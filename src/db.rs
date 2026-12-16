@@ -1,0 +1,336 @@
+use crate::*;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value as V};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+mod jobs;
+mod plans;
+mod triggers;
+pub use plans::{Plan, Work};
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+pub struct Store(pub Connection);
+pub fn defaults() -> V {
+    json!({
+"name":"热猫","wake":"你好热猫","voice":false,"identity":"open","save_guest_voice":true,"idle":30,"pause":600,
+"model":"deepseek-chat","chat_url":"https://api.deepseek.com/chat/completions","chat_key":"",
+"engine":"classic","seed_key":"","seed_voice":voice::realtime::VOICES[0].0,
+"asr":"doubao","asr_url":"https://api.siliconflow.cn/v1/audio/transcriptions","asr_model":"FunAudioLLM/SenseVoiceSmall","asr_key":"",
+"tts_url":"https://api.siliconflow.cn/v1/audio/speech","tts_model":"FunAudioLLM/CosyVoice2-0.5B","speaker":"FunAudioLLM/CosyVoice2-0.5B:alex","tts_key":"",
+"persona":"你是一只机灵、温柔的桌面猫。用自然简洁的中文交流。","auto_memory":true,"tools":true,"terminal":false,"scripts":false,"edit":false,"files":false,"voice_create":false,"web":false,"guest_search":false,"volume":false,"notify":true,"serial":"","search_url":"","print":[]})
+}
+
+pub fn public(mut cfg: V) -> V {
+    for key in ["chat_key", "tts_key", "asr_key", "seed_key"] {
+        cfg[key] = json!(cfg[key].as_str().is_some_and(|s| !s.is_empty()));
+    }
+    cfg["print"] = json!(cfg["print"].as_array().is_some_and(|v| v.len() == 192));
+    cfg
+}
+impl Store {
+    pub fn open(path: &std::path::Path) -> R<Self> {
+        let c = Connection::open(path)?;
+        c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS mobile(hash BLOB PRIMARY KEY,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS prefs(id INTEGER PRIMARY KEY,body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS msg(id INTEGER PRIMARY KEY,chat INTEGER REFERENCES chats(id) ON DELETE CASCADE,role TEXT,txt TEXT);
+CREATE TABLE IF NOT EXISTS msg_files(msg INTEGER PRIMARY KEY REFERENCES msg(id) ON DELETE CASCADE, receipts TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS msg_web(msg INTEGER PRIMARY KEY REFERENCES msg(id) ON DELETE CASCADE, details TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS msg_voice(msg INTEGER PRIMARY KEY REFERENCES msg(id) ON DELETE CASCADE, speaker TEXT NOT NULL, private INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS msg_chat ON msg(chat,id);
+CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEXT UNIQUE,at INTEGER);")?;
+        jobs::initialize(&c)?;
+        Ok(Self(c))
+    }
+    pub fn setting(&self) -> R<V> {
+        let mut cfg = defaults();
+        if let Some(s) = self
+            .0
+            .query_row("SELECT body FROM prefs WHERE id=1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            let v: V = serde_json::from_str(&s)?;
+            for (k, x) in v.as_object().ok_or("设置损坏")? {
+                cfg[k] = x.clone()
+            }
+        }
+        Ok(cfg)
+    }
+    pub fn save(&self, cfg: &V) -> R<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO prefs VALUES(1,?)",
+            [cfg.to_string()],
+        )?;
+        Ok(())
+    }
+    pub fn patch(&self, p: &V) -> R<()> {
+        let mut cfg = self.setting()?;
+        for (k, x) in p.as_object().ok_or("无效设置")? {
+            if k == "print" {
+                return Err("请单独录入声纹".into());
+            }
+            let old = &cfg[k];
+            if old.is_null()
+                || std::mem::discriminant(old) != std::mem::discriminant(x)
+                || x.to_string().len() > 4096
+            {
+                return Err("无效设置项".into());
+            }
+            cfg[k] = x.clone();
+        }
+        if !matches!(cfg["engine"].as_str(), Some("classic" | "seeduplex"))
+            || !voice::realtime::VOICES
+                .iter()
+                .any(|(id, _)| cfg["seed_voice"] == *id)
+        {
+            return Err("请选择受支持的语音引擎和豆包音色".into());
+        }
+        if cfg["engine"] == "seeduplex" && field(&cfg, "seed_key").trim().is_empty() {
+            return Err("请填写豆包实时语音 API Key，或先切回经典模式".into());
+        }
+        if !matches!(
+            cfg["identity"].as_str(),
+            Some("open" | "owner" | "identify")
+        ) || !matches!(cfg["asr"].as_str(), Some("doubao" | "file"))
+        {
+            return Err("未知模式".into());
+        }
+        if cfg["identity"] != "open" && cfg["print"].as_array().is_none_or(|v| v.len() != 192) {
+            return Err("请先录入声纹".into());
+        }
+        if !matches!(cfg["idle"].as_u64(), Some(5..=600))
+            || !matches!(cfg["pause"].as_u64(), Some(300..=2000))
+        {
+            return Err("等待时间须为 5–600 秒，断句 300–2000 毫秒".into());
+        }
+        if p.get("asr").is_some()
+            && self.setting()?["asr"] != cfg["asr"]
+            && p.get("asr_key").is_none()
+        {
+            cfg["asr_key"] = json!("");
+        }
+        let word = cfg["wake"].as_str().ok_or("请输入唤醒词")?;
+        if word.is_empty() {
+            return Err("请输入唤醒词".into());
+        }
+        voice_core::wake::validate(word)?;
+        for k in ["chat_url", "tts_url", "asr_url", "search_url"] {
+            let s = cfg[k].as_str().unwrap_or_default().to_string();
+            if k != "search_url" && p.get(k).is_some() && self.setting()?[k] != cfg[k] {
+                let key = k.replace("_url", "_key");
+                if p.get(&key).is_none() {
+                    cfg[&key] = json!("");
+                }
+            }
+            if !s.is_empty() {
+                let u = url::Url::parse(&s)?;
+                if u.scheme() != "https"
+                    && !(u.scheme() == "http" && u.host_str() == Some("127.0.0.1"))
+                {
+                    return Err("接口需要 HTTPS 或本机地址".into());
+                }
+            }
+        }
+        self.save(&cfg)
+    }
+    pub fn active(&self) -> R<i64> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT COALESCE((SELECT body FROM prefs WHERE id=2),'0')",
+                [],
+                |r| r.get::<_, String>(0),
+            )?
+            .parse()?)
+    }
+    pub fn select(&self, id: i64) -> R<()> {
+        if id != 0 {
+            self.0
+                .query_row("SELECT id FROM chats WHERE id=?", [id], |_| Ok(()))?;
+        }
+        self.0
+            .execute("INSERT OR REPLACE INTO prefs VALUES(2,?)", [id.to_string()])?;
+        Ok(())
+    }
+    pub fn start(&self, text: &str, speaker: Option<Who>) -> R<i64> {
+        let tx = self.0.unchecked_transaction()?;
+        let mut id = self.active()?;
+        if id == 0 {
+            self.0.execute(
+                "INSERT INTO chats(title) VALUES(?)",
+                [text.chars().take(24).collect::<String>()],
+            )?;
+            id = self.0.last_insert_rowid();
+            self.select(id)?
+        }
+        self.message(id, "user", text, speaker)?;
+        tx.commit()?;
+        Ok(id)
+    }
+    fn message(&self, id: i64, role: &str, t: &str, speaker: Option<Who>) -> R<i64> {
+        self.0.execute(
+            "INSERT INTO msg(chat,role,txt) VALUES (?,?,?)",
+            params![id, role, t],
+        )?;
+        let msg = self.0.last_insert_rowid();
+        if let Some(who) = speaker {
+            self.0.execute(
+                "INSERT INTO msg_voice(msg,speaker,private) VALUES(?,?,?)",
+                params![msg, who.label(), who.personal()],
+            )?;
+        }
+        Ok(msg)
+    }
+    pub fn last_message(&self) -> R<i64> {
+        Ok(self.0.query_row(
+            "SELECT coalesce(max(id),0) FROM msg WHERE chat=?",
+            [self.active()?],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn reply(
+        &self,
+        id: i64,
+        text: &str,
+        speaker: Option<Who>,
+        web: Option<&sources::Sources>,
+        files: &[V],
+    ) -> R<()> {
+        let tx = self.0.unchecked_transaction()?;
+        self.write_reply(id, text, speaker, web, files)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn write_reply(
+        &self,
+        id: i64,
+        text: &str,
+        speaker: Option<Who>,
+        web: Option<&sources::Sources>,
+        files: &[V],
+    ) -> R<()> {
+        let msg = self.message(id, "assistant", text, speaker)?;
+        if !files.is_empty() {
+            self.0.execute(
+                "INSERT INTO msg_files(msg,receipts) VALUES(?,?)",
+                params![msg, serde_json::to_string(files)?],
+            )?;
+        }
+        if let Some(web) = web {
+            self.0.execute(
+                "INSERT INTO msg_web(msg,details) VALUES(?,?)",
+                params![msg, serde_json::to_string(web)?],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn timeline(&self, id: i64, n: i64) -> R<Vec<V>> {
+        self.rows(id, n, true, i64::MAX)
+    }
+    pub fn history(&self, id: i64, n: i64) -> R<Vec<V>> {
+        self.rows(id, n, false, i64::MAX)
+    }
+    pub fn history_until(&self, id: i64, end: i64) -> R<Vec<V>> {
+        self.rows(id, 24, false, end)
+    }
+    fn rows(&self, id: i64, n: i64, display: bool, end: i64) -> R<Vec<V>> {
+        // The authenticated timeline can show saved guest transcripts. Model history
+        // must omit those turns, including the assistant side, before limiting rows.
+        let sql = if display {
+            "SELECT role,txt,details,m.id,v.speaker,f.receipts FROM msg m
+             LEFT JOIN msg_files f ON m.id=f.msg
+             LEFT JOIN msg_web w ON m.id=w.msg LEFT JOIN msg_voice v ON m.id=v.msg
+             WHERE chat=? AND m.id<=? ORDER BY m.id DESC LIMIT ?"
+        } else {
+            "SELECT role,txt FROM msg m LEFT JOIN msg_voice v ON m.id=v.msg
+             WHERE chat=? AND m.id<=? AND coalesce(v.private,1)=1 ORDER BY m.id DESC LIMIT ?"
+        };
+        let mut q = self.0.prepare(sql)?;
+        let mut v = q
+            .query_map([id, end, n], |r| {
+                let mut m = json!({"role":r.get::<_,String>(0)?,"content":r.get::<_,String>(1)?});
+                if display {
+                    m["id"] = json!(r.get::<_, i64>(3)?);
+                    if let Some(speaker) = r.get::<_, Option<String>>(4)? {
+                        m["voice"] = json!(speaker);
+                    }
+                    if let Some(raw) = r.get::<_, Option<String>>(5)? {
+                        if let Ok(files) = serde_json::from_str::<Vec<V>>(&raw) {
+                            m["files"] = V::Array(files);
+                        }
+                    }
+                    if let Some(raw) = r.get::<_, Option<String>>(2)? {
+                        if let Ok(v) = serde_json::from_str::<V>(&raw) {
+                            m["web"] = v;
+                        }
+                    }
+                }
+                Ok(m)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        v.reverse();
+        Ok(v)
+    }
+    pub fn list(&self, sql: &str) -> R<Vec<V>> {
+        let mut q = self.0.prepare(sql)?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+    }
+    pub fn memories(&self) -> R<Vec<V>> {
+        self.list("SELECT json_object('id',id,'text',txt,'time',at) FROM memories ORDER BY at DESC,id DESC LIMIT 150")
+    }
+    pub fn remember(&self, t: &str) -> R<()> {
+        if t.len() > 1000 || t.trim().is_empty() || t.contains("sk-") {
+            return Err("记忆为空、过长或含密钥".into());
+        }
+        self.0.execute(
+            "INSERT OR IGNORE INTO memories(txt,at)VALUES (?,?)",
+            params![t.trim(), now()],
+        )?;
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resume() -> R<()> {
+        let s = Store::open(":memory:".as_ref())?;
+        assert_eq!(s.active()?, 0);
+        let id = s.start("猫", None)?;
+        s.start("狗", None)?;
+        assert_eq!(s.history(id, 5)?.len(), 2);
+        s.select(0)?;
+        assert_ne!(id, s.start("新", None)?);
+        s.select(id)?;
+        assert_eq!(s.active()?, id);
+        Ok(())
+    }
+    #[test]
+    fn reminders() -> R<()> {
+        let s = Store::open(":memory:".as_ref())?;
+        let id = s.job("提醒", "a", 10, 60)?;
+        s.job("提醒", "b", 20, 0)?;
+        assert_eq!(s.due(400)?.len(), 2);
+        assert!(s.due(401)?.is_empty());
+        assert!(s.progress(id, "取消", "")?);
+        assert!(s.due(700)?.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn secret() -> R<()> {
+        let s = Store::open(":memory:".as_ref())?;
+        s.patch(&json!({"chat_key":"private-key"}))?;
+        assert!(!public(s.setting()?).to_string().contains("private-key"));
+        assert!(s.patch(&json!({"identity":"owner"})).is_err());
+        Ok(())
+    }
+}

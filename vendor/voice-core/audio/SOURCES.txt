@@ -1,0 +1,18 @@
+HotDog desktop voice processing / 热狗桌面语音增强
+Silero VAD v5.1.2 by Silero Team (MIT), original silero_vad.onnx renamed silero-vad.onnx
+https://github.com/snakers4/silero-vad/tree/v5.1.2/src/silero_vad/data
+SHA256 2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f
+3D-Speaker, CAM++ Chinese speaker verification (Apache-2.0)
+https://www.modelscope.ai/models/iic/speech_campplus_sv_zh-cn_16k-common
+ONNX conversion from https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models
+3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx (renamed campplus.onnx)
+SHA256 e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25
+Embedding preprocessing reference https://github.com/k2-fsa/sherpa-onnx/blob/master/scripts/3dspeaker/test-onnx.py
+See adjacent license and notices files.
+Seeduplex local Chinese wake words: Icefall / sherpa-onnx Zipformer, WenetSpeech 3.3M, 2024-01-01 (Apache-2.0).
+https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2
+https://www.modelscope.cn/models/pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01
+Original tokens.txt and epoch-99-avg-1-chunk-16-left-64.int8.onnx models renamed with kws- prefix.
+Encoder SHA256 dd784973fc9d2fabb3b800d6dcd20fc3b0ca84f8e2415afe54b032878e447f4d
+Decoder SHA256 ed83454004d5bd16d831eaf00adcd181ed7734886aab6ef440f3ffa5aa3cfe3b
+Joiner SHA256 f79760052b87239e325f0567c752ad3130b30d92effb847d4307743c20c59a24

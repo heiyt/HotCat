@@ -1,0 +1,17 @@
+[Unit]
+Description=HotCat desktop companion
+After=pipewire.service wireplumber.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/opt/hotcat/hotcat serve
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+TimeoutStopSec=8
+
+[Install]
+WantedBy=default.target

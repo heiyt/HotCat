@@ -1,0 +1,21 @@
+/dist
+/target
+*.db*
+*.key
+*.env
+settings.json
+!Cargo.lock
+
+# Local development notes, machine-specific toolchain and private state
+/history/
+/VERIFICATION.md
+/deploy/cross.ps1
+*.sqlite*
+.env.*
+*.pem
+*.log
+*.bak
+__pycache__/
+.idea/
+.vscode/
+**/target/
