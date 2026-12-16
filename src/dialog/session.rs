@@ -5,12 +5,14 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub struct GuestSession {
     context: Vec<V>,
+    pub revision: u64,
     temporary: VecDeque<V>,
 }
 impl GuestSession {
     pub fn clear(&mut self) {
         self.context.clear();
         self.temporary.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
     pub fn reset_context(&mut self) {
         self.context.clear();
@@ -32,6 +34,7 @@ impl GuestSession {
             item["web"] = serde_json::to_value(web)?;
         }
         self.temporary.push_back(item);
+        self.revision = self.revision.wrapping_add(1);
         if self.temporary.len() > 200 {
             self.temporary.pop_front();
         }
@@ -52,23 +55,24 @@ impl GuestSession {
         who: Who,
         text: &str,
         save: bool,
-    ) -> R<(i64, Vec<V>)> {
+    ) -> R<(i64, Option<i64>, Vec<V>)> {
         let line = json!({"role":"user","content":text});
-        let chat = if save {
-            db.start(text, Some(who))?
+        let (chat, msg) = if save {
+            let (chat, msg) = db.start_turn(text, Some(who))?;
+            (chat, Some(msg))
         } else {
             self.show(db, who, &line, None)?;
-            0
+            (0, None)
         };
         if who == Who::Unknown {
             self.reset_context();
-            return Ok((chat, vec![line]));
+            return Ok((chat, msg, vec![line]));
         }
         self.context.push(line);
         if self.context.len() > 12 {
             self.context.drain(..2);
         }
-        Ok((chat, self.context.clone()))
+        Ok((chat, msg, self.context.clone()))
     }
 }
 
@@ -78,6 +82,7 @@ impl Turn {
         text: &str,
         web: Option<&sources::Sources>,
         mut files: Vec<V>,
+        notices: &[db::AttachmentNotice],
         output_name: &str,
     ) -> R<()> {
         let a = &self.app;
@@ -91,12 +96,14 @@ impl Turn {
             }
             // While cancellation and settings changes are excluded, verify the final
             // name on disk before committing either a successful job or chat receipt.
+            let _files = (!output_name.is_empty()).then(|| a.file_lock.lock().unwrap());
+            let mut batch = workspace::NewFiles::default();
             if !output_name.is_empty() {
                 if !tools::can_create(&d.setting()?, self.who) {
                     return Err("文件权限已关闭，未写入工作区".into());
                 }
-                let _guard = a.file_lock.lock().unwrap();
-                let saved = workspace::create(&a.files, output_name, text)
+                let saved = batch
+                    .create(&a.files, output_name, text)
                     .map_err(|e| format!("文件未保存 · {e}"))?;
                 files.push(saved);
             }
@@ -116,11 +123,19 @@ impl Turn {
                 d.write_reply(self.chat, text, None, web, &files)?;
             }
             tx.commit()?;
+            batch.commit();
             return Ok(());
         }
         self.check()?;
         if self.chat > 0 {
-            d.reply(self.chat, text, self.voice.then_some(self.who), web, &files)?;
+            d.complete_reply(
+                self.chat,
+                text,
+                self.voice.then_some(self.who),
+                web,
+                &files,
+                notices,
+            )?;
         }
         if !self.who.personal() {
             let mut guest = a.guest.lock().unwrap();

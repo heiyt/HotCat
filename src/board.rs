@@ -1,31 +1,38 @@
 use super::*;
+use std::io::ErrorKind;
+use std::time::Instant;
+
+const HEARTBEAT_LIMIT: Duration = Duration::from_secs(4);
+const POWER_LIFETIME: Duration = Duration::from_secs(6);
+
+fn clear_link(live: &Mutex<Live>, label: String, online: Option<bool>) {
+    let mut l = live.lock().unwrap();
+    l.board = label;
+    l.board_online = online;
+    l.telemetry = V::Null;
+}
 
 pub fn spawn(a: Arc<App>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while !a.stop_service.load(SeqCst) {
             let version = a.settings.load(SeqCst);
-            let path = a
-                .db()
-                .setting()
-                .ok()
-                .map(|c| field(&c, "serial").to_string())
-                .unwrap_or_default();
-            if path.is_empty() {
-                let mut l = a.live.lock().unwrap();
-                l.board = "模拟".into();
-                l.board_online = None;
-                l.telemetry = V::Null;
-            } else if let Err(e) = connected(&a, &path, version) {
-                let mut l = a.live.lock().unwrap();
-                l.board = format!("未连接 · {e}");
-                l.board_online = Some(false);
-                l.telemetry = V::Null;
+            let path = a.db().setting().map(|cfg| field(&cfg, "serial").to_owned());
+            match path {
+                Err(_) => clear_link(&a.live, "读取串口设置失败".into(), None),
+                Ok(path) if path.is_empty() => {
+                    clear_link(&a.live, "模拟".into(), None);
+                }
+                Ok(path) => {
+                    if let Err(e) = connected(&a, &path, version) {
+                        clear_link(&a.live, format!("未连接 · {e}"), Some(false));
+                    }
+                }
             }
             thread::park_timeout(Duration::from_secs(2));
         }
     })
 }
-fn connected(a: &App, path: &str, version: u64) -> R<()> {
+fn connected(a: &App, path: &str, mut version: u64) -> R<()> {
     if !(path.starts_with("/dev/ttyUSB") || path.starts_with("/dev/ttyACM"))
         || path[5..].contains('/')
     {
@@ -35,50 +42,132 @@ fn connected(a: &App, path: &str, version: u64) -> R<()> {
         .timeout(Duration::from_millis(6))
         .open()?;
     exchange(&a.live, &mut *dev, || {
-        a.settings.load(SeqCst) == version && !a.stop_service.load(SeqCst)
+        if a.stop_service.load(SeqCst) {
+            return false;
+        }
+        let current = a.settings.load(SeqCst);
+        if current == version {
+            return true;
+        }
+        // Voice activation and other unrelated settings must not reset the MCU.
+        version = current;
+        a.db()
+            .setting()
+            .is_ok_and(|cfg| field(&cfg, "serial") == path)
     })
 }
 fn exchange(
     live: &Mutex<Live>,
     dev: &mut dyn serialport::SerialPort,
-    running: impl Fn() -> bool,
+    running: impl FnMut() -> bool,
 ) -> R<()> {
     let result = session(live, dev, running);
+    // An intentional port change is not an offline edge. A lost connection
+    // stays offline throughout retries until the next successful handshake.
+    clear_link(live, "已断开".into(), result.is_err().then_some(false));
     // Best effort even on timeouts. The MCU must also stop on loss of heartbeat.
     let stop = writeln!(dev, "{}", json!({"type":"stop","mouth":0}));
     result?;
     stop?;
     Ok(())
 }
+
+struct Link {
+    ready: bool,
+    last_ack: Instant,
+    power_at: Option<Instant>,
+}
+
+impl Link {
+    fn new(live: &Mutex<Live>) -> Self {
+        let mut l = live.lock().unwrap();
+        l.board = "等待控制板回应".into();
+        if l.board_online == Some(true) {
+            l.board_online = None;
+        }
+        l.telemetry = V::Null;
+        Self {
+            ready: false,
+            last_ack: Instant::now(),
+            power_at: None,
+        }
+    }
+
+    fn check(&mut self, live: &Mutex<Live>, now: Instant) -> R<()> {
+        if now.duration_since(self.last_ack) > HEARTBEAT_LIMIT {
+            return Err("控制板心跳超时".into());
+        }
+        // Heartbeats do not extend the lifetime of an old power measurement.
+        if self
+            .power_at
+            .is_some_and(|at| now.duration_since(at) >= POWER_LIFETIME)
+        {
+            live.lock().unwrap().telemetry = V::Null;
+            self.power_at = None;
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, live: &Mutex<Live>, packet: &V) -> R<()> {
+        let measurement = match field(packet, "type") {
+            "hello" if packet["v"] == 1 => None,
+            "hello" => return Err("控制板协议版本不匹配".into()),
+            "heartbeat" if self.ready => None,
+            "power" if self.ready => {
+                let amps = packet["amps"]
+                    .as_f64()
+                    .filter(|v| *v >= 0. && (*v * 1000.).is_finite());
+                let watts = packet["watts"]
+                    .as_f64()
+                    .filter(|v| *v >= 0. && v.is_finite());
+                if amps.is_none() && watts.is_none() {
+                    return Ok(());
+                }
+                Some(json!({"amps":amps,"watts":watts,"at":db::now()}))
+            }
+            _ => return Ok(()),
+        };
+        self.last_ack = Instant::now();
+        if !self.ready {
+            self.ready = true;
+            let mut l = live.lock().unwrap();
+            l.board = "已连接".into();
+            l.board_online = Some(true);
+        }
+        if let Some(power) = measurement {
+            self.power_at = Some(self.last_ack);
+            live.lock().unwrap().telemetry = power;
+        }
+        Ok(())
+    }
+}
+
 fn session(
     live: &Mutex<Live>,
     dev: &mut dyn serialport::SerialPort,
-    running: impl Fn() -> bool,
+    mut running: impl FnMut() -> bool,
 ) -> R<()> {
     let mut line = Vec::new();
     let mut overflow = false;
     let mut buf = [0; 256];
     let mut seq = 0u64;
-    let mut ack = std::time::Instant::now();
-    let mut valid = false;
+    let mut link = Link::new(live);
     writeln!(dev, "{}", json!({"type":"hello","v":1}))?;
-    live.lock().unwrap().board = "等待控制板回应".into();
     while running() {
-        if ack.elapsed() > Duration::from_secs(4) {
-            return Err("控制板心跳超时".into());
-        }
-        if !valid && seq > 0 && seq.is_multiple_of(25) {
+        link.check(live, Instant::now())?;
+        if !link.ready && seq > 0 && seq.is_multiple_of(25) {
             writeln!(dev, "{}", json!({"type":"hello","v":1}))?;
         }
-        let pkt = {
-            let l = live.lock().unwrap();
-            json!({"type":"pose","seq":seq,"play":l.turn,"talk":l.speaking,"active":l.active,"emotion":l.emotion,"strength":l.strength,"mouth":l.mouth})
-        };
-        if valid {
+        if link.ready {
+            let pkt = {
+                let l = live.lock().unwrap();
+                json!({"type":"pose","seq":seq,"play":l.turn,"talk":l.speaking,"active":l.active,"emotion":l.emotion,"strength":l.strength,"mouth":l.mouth})
+            };
             writeln!(dev, "{pkt}")?;
         }
         seq += 1;
         match dev.read(&mut buf) {
+            Ok(0) => return Err("串口已断开".into()),
             Ok(n) => {
                 for b in &buf[..n] {
                     if *b == 10 {
@@ -88,19 +177,7 @@ fn session(
                             continue;
                         }
                         if let Ok(v) = serde_json::from_slice::<V>(&line) {
-                            if v["type"] == "hello" && v["v"] == 1 {
-                                valid = true;
-                            }
-                            if valid && matches!(field(&v, "type"), "hello" | "power" | "heartbeat")
-                            {
-                                ack = std::time::Instant::now();
-                                let mut l = live.lock().unwrap();
-                                l.board = "已连接".into();
-                                l.board_online = Some(true);
-                                if v["type"] == "power" {
-                                    l.telemetry = json!({"amps":v["amps"].as_f64(),"watts":v["watts"].as_f64(),"at":db::now()})
-                                }
-                            }
+                            link.receive(live, &v)?;
                         }
                         line.clear();
                     } else if line.len() < 1024 {
@@ -110,13 +187,57 @@ fn session(
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
             Err(e) => return Err(e.into()),
         }
         thread::sleep(Duration::from_millis(34));
     }
     Ok(())
 }
+
+#[test]
+fn heartbeat_cannot_revive_an_expired_power_sample() -> R<()> {
+    let live = Mutex::new(Live::default());
+    let mut link = Link::new(&live);
+    let power = json!({"type":"power","amps":1.2,"watts":6});
+    link.receive(&live, &power)?;
+    assert!(!link.ready);
+    assert!(live.lock().unwrap().telemetry.is_null());
+    link.receive(&live, &json!({"type":"hello","v":1}))?;
+    link.receive(&live, &power)?;
+    let sample = link.power_at.unwrap();
+    link.receive(&live, &json!({"type":"power","amps":-1,"watts":null}))?;
+    assert_eq!(link.last_ack, sample);
+    link.receive(&live, &json!({"type":"heartbeat"}))?;
+    link.last_ack = sample + Duration::from_secs(5);
+    link.check(&live, sample + POWER_LIFETIME)?;
+    assert!(live.lock().unwrap().telemetry.is_null());
+    assert_eq!(live.lock().unwrap().board_online, Some(true));
+    assert!(link.check(&live, sample + Duration::from_secs(10)).is_err());
+    Ok(())
+}
+
+#[test]
+fn reconnect_requires_a_fresh_handshake_and_measurements() -> R<()> {
+    let live = Mutex::new(Live {
+        board_online: Some(false),
+        telemetry: json!({"amps":1.0,"watts":5}),
+        ..Default::default()
+    });
+    let mut link = Link::new(&live);
+    assert!(live.lock().unwrap().telemetry.is_null());
+    link.receive(&live, &json!({"type":"heartbeat"}))?;
+    assert_eq!(live.lock().unwrap().board_online, Some(false));
+    link.receive(&live, &json!({"type":"hello","v":1}))?;
+    assert_eq!(live.lock().unwrap().board_online, Some(true));
+    link.receive(&live, &json!({"type":"power","watts":0}))?;
+    let reading = live.lock().unwrap().telemetry.clone();
+    assert!(reading["amps"].is_null());
+    assert_eq!(reading["watts"].as_f64(), Some(0.));
+    assert!(link.receive(&live, &json!({"type":"hello","v":2})).is_err());
+    Ok(())
+}
+
 #[test]
 fn virtual_controller() -> R<()> {
     use serialport::{SerialPort, TTYPort};
@@ -179,6 +300,8 @@ fn virtual_controller() -> R<()> {
         keep.store(false, SeqCst);
         worker.join().unwrap()?;
         check?;
+        assert_eq!(live.lock().unwrap().board_online, None);
+        assert!(live.lock().unwrap().telemetry.is_null());
         for _ in 0..8 {
             let last = read(&mut sim)?;
             if last["type"] == "stop" && last["mouth"] == 0 {

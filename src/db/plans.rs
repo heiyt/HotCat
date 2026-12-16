@@ -207,8 +207,10 @@ impl Store {
     pub fn switch_plan(&self, id: i64, rev: Option<i64>, resume: bool) -> R<()> {
         let sql = if resume {
             // Interrupted one-shot actions require explicit recreation, never blind replay.
-            "UPDATE jobs SET status='等待中',rev=rev+1,detail='已恢复',pending=0,latched=0,
-             due=CASE WHEN period>0 AND due<=?3 THEN ?3+period-(?3-due)%period ELSE due END
+            "UPDATE jobs SET status='等待中',rev=rev+1,detail='已恢复',pending=0,
+             latched=CASE WHEN status='待核实' THEN latched ELSE 0 END,
+             due=CASE WHEN period>0 AND (due<=?3 OR status='待核实')
+                      THEN max(?3,due)+period-(max(?3,due)-due)%period ELSE due END
              WHERE id=?1 AND (?2 IS NULL OR rev=?2) AND
              ((status='已暂停' AND (kind IN ('条件触发','温度监控') OR due>?3 OR period>0))
               OR (status='待核实' AND (period>0 OR kind='条件触发')))"
@@ -233,7 +235,7 @@ impl Store {
             .query_row(
                 "SELECT id,chat_id,txt,kind,origin,readout,anchor,output_name,device,rule,detail
              FROM jobs WHERE status='等待中'
-             AND (SELECT count(*) FROM jobs WHERE status IN ('执行中','应用中'))<2
+             AND (SELECT count(*) FROM jobs WHERE status IN ('执行中','应用中','取消中'))<2
              AND (pending=1 OR kind='后台任务' OR (kind='定时执行' AND due<=?))
              ORDER BY id LIMIT 1",
                 [time],
@@ -281,7 +283,8 @@ impl Store {
           detail=CASE WHEN period>0 OR kind='条件触发' THEN ?1||' · '||?2 ELSE ?2 END,
           status=CASE WHEN period>0 OR kind='条件触发' THEN '等待中' ELSE ?1 END,
           due=CASE WHEN period>0 THEN max(?3,due)+period-(max(?3,due)-due)%period ELSE due END,
-          rev=rev+1 WHERE id=?4 AND status IN ('执行中','应用中')",
+          rev=rev+1 WHERE id=?4 AND status IN ('执行中','应用中')
+          AND NOT EXISTS(SELECT 1 FROM tool_audit WHERE job=?4 AND status='执行中')",
             params![state, detail, time, id],
         )? == 1)
     }
@@ -355,6 +358,34 @@ mod tests {
         assert!(db.claim(first + 18000)?.is_none());
         Ok(())
     }
+    #[test]
+    fn interrupted_schedules_never_repeat_the_consumed_slot() -> R<()> {
+        let d = Store::open(":memory:".as_ref())?;
+        let first = now() + 3600;
+        let plan = Plan {
+            kind: "定时执行".into(),
+            text: "系统状态".into(),
+            due: first,
+            period: 600,
+            device: Some(system::Action::Status),
+            ..Default::default()
+        };
+        let id = d.create_plan(&plan, 0, "web")?;
+        assert_eq!(d.claim(first)?.unwrap().id, id);
+        d.begin_device(id)?;
+        d.begin_tool(0, id, Who::Admin, "system_info")?;
+        jobs::initialize(&d.0)?;
+        assert_eq!(d.jobs()?[0]["status"], "待核实");
+        assert_eq!(d.recent_tools(1)?[0]["status"], "待核实");
+        assert!(d.claim(first + 600)?.is_none());
+        assert!(!d.progress(id, "执行中", "迟到")?);
+        // Even if the clock moved backwards, resume starts at the next slot.
+        d.switch_plan(id, None, true)?;
+        assert!(d.claim(first)?.is_none());
+        assert_eq!(d.claim(first + 600)?.unwrap().id, id);
+        Ok(())
+    }
+
     #[test]
     fn monitor_rearms_only_after_cooling_and_survives_pause() -> R<()> {
         let db = Store::open(":memory:".as_ref())?;

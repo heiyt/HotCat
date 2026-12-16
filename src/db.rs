@@ -3,7 +3,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value as V};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod artifacts;
 mod jobs;
+mod memory;
+pub use artifacts::AttachmentNotice;
 mod plans;
 mod triggers;
 pub use plans::{Plan, Work};
@@ -22,7 +25,7 @@ pub fn defaults() -> V {
 "engine":"classic","seed_key":"","seed_voice":voice::realtime::VOICES[0].0,
 "asr":"doubao","asr_url":"https://api.siliconflow.cn/v1/audio/transcriptions","asr_model":"FunAudioLLM/SenseVoiceSmall","asr_key":"",
 "tts_url":"https://api.siliconflow.cn/v1/audio/speech","tts_model":"FunAudioLLM/CosyVoice2-0.5B","speaker":"FunAudioLLM/CosyVoice2-0.5B:alex","tts_key":"",
-"persona":"你是一只机灵、温柔的桌面猫。用自然简洁的中文交流。","auto_memory":true,"tools":true,"terminal":false,"scripts":false,"edit":false,"files":false,"voice_create":false,"web":false,"guest_search":false,"volume":false,"notify":true,"serial":"","search_url":"","print":[]})
+"persona":"你是一只机灵、温柔的桌面猫。用自然简洁的中文交流。","turn_steps":6,"auto_memory":true,"tools":true,"terminal":false,"scripts":false,"script_mode":"review","host_review":false,"edit":false,"files":false,"voice_create":false,"voice_read":false,"web":false,"guest_search":false,"volume":false,"notify":true,"serial":"","search_url":"","print":[]})
 }
 
 pub fn public(mut cfg: V) -> V {
@@ -85,6 +88,15 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
                 return Err("无效设置项".into());
             }
             cfg[k] = x.clone();
+        }
+        if !matches!(cfg["turn_steps"].as_u64(), Some(2..=12)) {
+            return Err("每轮模型步数须为 2 到 12 的整数".into());
+        }
+        if !matches!(cfg["script_mode"].as_str(), Some("review" | "auto")) {
+            return Err("未知脚本模式".into());
+        }
+        if p["scripts"] == false {
+            cfg["script_mode"] = json!("review");
         }
         if !matches!(cfg["engine"].as_str(), Some("classic" | "seeduplex"))
             || !voice::realtime::VOICES
@@ -161,6 +173,9 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
         Ok(())
     }
     pub fn start(&self, text: &str, speaker: Option<Who>) -> R<i64> {
+        Ok(self.start_turn(text, speaker)?.0)
+    }
+    pub fn start_turn(&self, text: &str, speaker: Option<Who>) -> R<(i64, i64)> {
         let tx = self.0.unchecked_transaction()?;
         let mut id = self.active()?;
         if id == 0 {
@@ -171,9 +186,9 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
             id = self.0.last_insert_rowid();
             self.select(id)?
         }
-        self.message(id, "user", text, speaker)?;
+        let msg = self.message(id, "user", text, speaker)?;
         tx.commit()?;
-        Ok(id)
+        Ok((id, msg))
     }
     fn message(&self, id: i64, role: &str, t: &str, speaker: Option<Who>) -> R<i64> {
         self.0.execute(
@@ -218,12 +233,7 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
         files: &[V],
     ) -> R<()> {
         let msg = self.message(id, "assistant", text, speaker)?;
-        if !files.is_empty() {
-            self.0.execute(
-                "INSERT INTO msg_files(msg,receipts) VALUES(?,?)",
-                params![msg, serde_json::to_string(files)?],
-            )?;
-        }
+        self.attach(msg, files)?;
         if let Some(web) = web {
             self.0.execute(
                 "INSERT INTO msg_web(msg,details) VALUES(?,?)",
@@ -251,12 +261,25 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
              WHERE chat=? AND m.id<=? ORDER BY m.id DESC LIMIT ?"
         } else {
             "SELECT role,txt FROM msg m LEFT JOIN msg_voice v ON m.id=v.msg
-             WHERE chat=? AND m.id<=? AND coalesce(v.private,1)=1 ORDER BY m.id DESC LIMIT ?"
+             WHERE chat=? AND m.id<=? AND role IN ('user','assistant')
+               AND coalesce(v.private,1)=1 ORDER BY m.id DESC LIMIT ?"
         };
         let mut q = self.0.prepare(sql)?;
         let mut v = q
-            .query_map([id, end, n], |r| {
+            .query_map([id, end, if display { n } else { -1 }], |r| {
                 let mut m = json!({"role":r.get::<_,String>(0)?,"content":r.get::<_,String>(1)?});
+                if display && m["role"] == "receipt" {
+                    m["role"] = json!("assistant");
+                    m["receipt"] = json!(true);
+                }
+                if m["role"] == "assistant" {
+                    if let Some(body) = m["content"].as_str() {
+                        let clean = dialog::history_text(body);
+                        if clean != body {
+                            m["content"] = json!(clean);
+                        }
+                    }
+                }
                 if display {
                     m["id"] = json!(r.get::<_, i64>(3)?);
                     if let Some(speaker) = r.get::<_, Option<String>>(4)? {
@@ -267,6 +290,12 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
                             m["files"] = V::Array(files);
                         }
                     }
+                    if m["role"] == "assistant"
+                        && m.get("files").is_none()
+                        && dialog::attachment_notice(field(&m, "content"))
+                    {
+                        m["content"] = json!("这条旧回复没有对应的附件。");
+                    }
                     if let Some(raw) = r.get::<_, Option<String>>(2)? {
                         if let Ok(v) = serde_json::from_str::<V>(&raw) {
                             m["web"] = v;
@@ -275,6 +304,17 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
                 }
                 Ok(m)
             })?
+            // Older builds saved both the notice and its model echoes as
+            // assistant text. Keep the original timeline, omit them from prompts.
+            .filter(|row| {
+                display
+                    || !row.as_ref().is_ok_and(|m| {
+                        m["role"] == "assistant"
+                            && (dialog::attachment_notice(field(m, "content"))
+                                || dialog::invalid_notice(field(m, "content")))
+                    })
+            })
+            .take(n as usize)
             .collect::<Result<Vec<_>, _>>()?;
         v.reverse();
         Ok(v)
@@ -283,19 +323,6 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
         let mut q = self.0.prepare(sql)?;
         let rows = q.query_map([], |r| r.get::<_, String>(0))?;
         rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
-    }
-    pub fn memories(&self) -> R<Vec<V>> {
-        self.list("SELECT json_object('id',id,'text',txt,'time',at) FROM memories ORDER BY at DESC,id DESC LIMIT 150")
-    }
-    pub fn remember(&self, t: &str) -> R<()> {
-        if t.len() > 1000 || t.trim().is_empty() || t.contains("sk-") {
-            return Err("记忆为空、过长或含密钥".into());
-        }
-        self.0.execute(
-            "INSERT OR IGNORE INTO memories(txt,at)VALUES (?,?)",
-            params![t.trim(), now()],
-        )?;
-        Ok(())
     }
 }
 #[cfg(test)]

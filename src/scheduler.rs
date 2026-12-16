@@ -17,20 +17,6 @@ pub fn spawn(app: Arc<App>) {
 }
 
 fn poll(a: &Arc<App>, tick: u64, events: &mut conditions::events::Watcher) -> R<()> {
-    // A broken event source must not block unrelated timers and reminders.
-    match events.poll(a) {
-        Ok(lines) if !lines.is_empty() => a.notice(&lines.join("。")),
-        Err(e) => a.error(format!("事件采集失败 · {e}")),
-        _ => (),
-    }
-    if tick.is_multiple_of(10) && a.db().monitoring()? {
-        let telemetry = a.live.lock().unwrap().telemetry.clone();
-        let sample = system::sensors::Readings::sample(&telemetry);
-        let alarms = a.db().evaluate_conditions(&sample)?;
-        if !alarms.is_empty() {
-            a.notice(&alarms.join("。"));
-        }
-    }
     let now = db::now();
     if now < 1_704_067_200 {
         return Err("设备时间异常，请先同步系统时间".into());
@@ -38,6 +24,19 @@ fn poll(a: &Arc<App>, tick: u64, events: &mut conditions::events::Watcher) -> R<
     let due = a.db().due(now)?;
     if !due.is_empty() {
         a.notice(&format!("提醒，{}", due.join("。")));
+    }
+    // A broken event source must not block unrelated timers and reminders.
+    match events.poll(a) {
+        Ok(lines) if !lines.is_empty() => a.notice(&lines.join("。")),
+        Err(e) => a.error(format!("事件采集失败 · {e}")),
+        _ => (),
+    }
+    if tick.is_multiple_of(10) {
+        match sample_conditions(a) {
+            Ok(lines) if !lines.is_empty() => a.notice(&lines.join("。")),
+            Err(e) => a.error(format!("条件采集失败 · {e}")),
+            _ => (),
+        }
     }
     if a.inflight.load(SeqCst) >= 3 {
         return Ok(());
@@ -73,6 +72,15 @@ fn poll(a: &Arc<App>, tick: u64, events: &mut conditions::events::Watcher) -> R<
     Ok(())
 }
 
+fn sample_conditions(a: &App) -> R<Vec<String>> {
+    if !a.db().monitoring()? {
+        return Ok(Vec::new());
+    }
+    let telemetry = a.live.lock().unwrap().telemetry.clone();
+    let sample = system::sensors::Readings::sample(&telemetry);
+    a.db().evaluate_conditions(&sample)
+}
+
 fn job_label(a: &App, id: i64) -> String {
     a.db()
         .job_title(id)
@@ -94,10 +102,29 @@ fn execute(app: &Arc<App>, work: &db::Work) -> R<String> {
         return dialog::execute_job(app, work);
     };
     // Reserve the irreversible step under the DB lock, then release it before OS I/O.
-    let cfg = app.db().begin_device(work.id)?;
-    work.check_source(&cfg)?;
-    let result = action.run(&cfg)?;
+    let (cfg, receipt) = {
+        let d = app.db();
+        let cfg = d.begin_device(work.id)?;
+        work.check_source(&cfg)?;
+        action.validate(&cfg)?;
+        let tool = match action {
+            system::Action::Status => "system_info",
+            system::Action::Volume { .. } => "volume",
+            system::Action::Mute => "mute",
+            system::Action::Unmute => "unmute",
+            system::Action::Brightness { .. } => "brightness",
+        };
+        let actor = if work.owner_voice {
+            Who::Owner
+        } else {
+            Who::Admin
+        };
+        (cfg, d.begin_tool(work.chat, work.id, actor, tool)?)
+    };
+    let outcome = action.run(&cfg);
     let d = app.db();
+    d.finish_tool(receipt, outcome.is_ok())?;
+    let result = outcome?;
     let tx = d.0.unchecked_transaction()?;
     if !d.finish_job(work.id, true, &result, db::now())? {
         return Err("设备动作已经执行，请核对结果".into());

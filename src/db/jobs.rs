@@ -1,4 +1,6 @@
 use super::*;
+#[path = "audit.rs"]
+mod audit;
 
 // Migrate the existing table in place so job IDs and scheduled times survive upgrades.
 pub(super) fn initialize(c: &Connection) -> R<()> {
@@ -65,8 +67,6 @@ pub(super) fn initialize(c: &Connection) -> R<()> {
             DROP TRIGGER IF EXISTS job_changed;",
         )?;
     }
-    // A new sensor sample is required after restart. Never replay a queued edge.
-    tx.execute("UPDATE jobs SET pending=0,latched=0 WHERE pending=1", [])?;
     // Internal rowids remain stable for existing event references. Public task
     // handles are independent 128-bit random values, including on older databases.
     if !tx.query_row(
@@ -101,8 +101,18 @@ pub(super) fn initialize(c: &Connection) -> R<()> {
             DELETE FROM job_events WHERE job=new.id AND id <=
                 (SELECT id FROM job_events WHERE job=new.id ORDER BY id DESC LIMIT 1 OFFSET 48);
         END;")?;
+    audit::initialize(&tx)?;
+    // Never replay queued events or an interrupted operation. Preserve a held
+    // threshold until a fresh sample actually resets it.
     tx.execute(
-        "UPDATE jobs SET status='待核实',rev=rev+1 WHERE status IN ('执行中','取消中','应用中')",
+        "UPDATE jobs SET pending=0,rev=rev+1,detail='重启前的触发已过期，等待下一次触发'
+         WHERE pending=1 AND status='等待中'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE jobs SET status='待核实',rev=rev+1,pending=0,
+         detail='服务中断，请核对已执行的操作。本次不会自动重试。'
+         WHERE status IN ('执行中','取消中','应用中')",
         [],
     )?;
     tx.commit()?;
@@ -173,20 +183,35 @@ impl Store {
     }
 
     pub fn cancel_job(&self, id: i64, rev: Option<i64>) -> R<()> {
-        changed(self.update_rows(id, "已取消", "停止后续步骤", rev)?)
+        // A tool already admitted by begin_tool may have affected the device or
+        // files. Keep the job visible until its receipt is durable.
+        let tx = self.0.unchecked_transaction()?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tool_audit WHERE job=? AND status='执行中')",
+            [id],
+            |r| r.get(0),
+        )?;
+        let (status, detail) = if active {
+            ("取消中", "停止后续步骤，等待当前操作返回")
+        } else {
+            ("已取消", "停止后续步骤")
+        };
+        changed(tx.execute(
+            "UPDATE jobs SET status=?1,detail=?2,rev=rev+1,pending=0
+             WHERE id=?3 AND status IN ('等待中','执行中','已暂停','待核实') AND (?4 IS NULL OR rev=?4)",
+            params![status, detail, id, rev],
+        )?)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn progress(&self, id: i64, status: &str, detail: &str) -> R<bool> {
-        Ok(self.update_rows(id, status, detail, None)? == 1)
-    }
-
-    // Detail-only updates must not invalidate a cancellation while a job is running.
-    fn update_rows(&self, id: i64, status: &str, detail: &str, rev: Option<i64>) -> R<usize> {
+        // Detail-only updates must not invalidate a cancellation while a job is running.
         Ok(self.0.execute(
             "UPDATE jobs SET status=?1,detail=?2,rev=rev+(status<>?1)
-             WHERE id=?3 AND status IN ('等待中','执行中','已暂停','待核实') AND (?4 IS NULL OR rev=?4)",
-            params![status, detail, id, rev],
-        )?)
+             WHERE id=?3 AND status IN ('等待中','执行中')",
+            params![status, detail, id],
+        )? == 1)
     }
 
     pub fn due(&self, time: i64) -> R<Vec<String>> {
@@ -254,7 +279,7 @@ impl Store {
             "SELECT json_object('id',uid,'kind',kind,'text',txt,'title',coalesce(title,'' ),
                                 'due',due,'period',period,'status',status,'detail',substr(detail,1,800),'rev',rev,
                                 'run_model',run_model,'rule',json(rule),'device',json(device),'output_name',output_name,'files',json(files),'threshold',threshold,'readout',readout,'origin',origin,'chat',chat_id)
-             FROM jobs WHERE status IN ('等待中','执行中','已暂停','待核实','应用中') OR id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 100) ORDER BY id DESC",
+             FROM jobs WHERE status IN ('等待中','执行中','取消中','已暂停','待核实','应用中') OR id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 100) ORDER BY id DESC",
         )?;
         for row in &mut rows {
             row["title"] = json!(title(field(row, "title"), field(row, "text")));

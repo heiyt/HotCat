@@ -33,7 +33,7 @@ impl Request {
         let reply = providers::chat_with_timeout(
             cfg,
             &messages,
-            vec![],
+            &[],
             |part| {
                 self.remaining(app)?;
                 bytes += part.len();
@@ -121,12 +121,7 @@ mod tests {
         let db = db::Store::open(":memory:".as_ref())?;
         db.remember("私人偏好")?;
         db.start("私人聊天", None)?;
-        let app = Arc::new(App::new(
-            db,
-            PathBuf::new(),
-            mpsc::sync_channel(1).0,
-            mpsc::sync_channel(1).0,
-        ));
+        let app = Arc::new(App::new(db, PathBuf::new(), mpsc::sync_channel(1).0));
         let cfg = json!({"name":"热猫","persona":"私人设定","model":"test-model",
             "chat_key":"fixture","chat_url":format!("{endpoint}/chat"),
             "tts_key":"fixture","tts_url":format!("{endpoint}/tts"),"tts_model":"fixture","speaker":"fixture"});

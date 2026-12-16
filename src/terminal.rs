@@ -1,6 +1,9 @@
-//! The model can query a fixed set of facts or request a review. Only the
-//! interactive CLI can launch an approved snapshot in a separate sandbox.
+//! One active sandbox at a time. Only approved snapshots or explicit automatic mode can run.
+mod execution;
+pub mod host;
+pub mod outputs;
 use super::*;
+pub use execution::{automatic, summary, web};
 use std::time::Instant;
 
 pub mod sandbox;
@@ -46,6 +49,7 @@ pub struct Review {
     digest: String,
     started: Instant,
     stage: Stage,
+    result: Option<V>,
 }
 impl Review {
     fn active(&self) -> bool {
@@ -55,18 +59,18 @@ impl Review {
         match self.stage {
             Stage::Pending | Stage::Running if !self.active() => "申请已过期，请重新申请",
             Stage::Pending => {
-                "尚未运行。请在三分钟内通过主机终端或 SSH 执行 hotcat review 核对并确认。"
+                "尚未运行。请在三分钟内通过网页聊天页或终端 hotcat review 核对并确认。"
             }
-            Stage::Running => "终端已领取，等待执行结果",
+            Stage::Running => "正在隔离运行",
             Stage::Rejected => "已拒绝，未运行",
-            Stage::Success => "已在受限环境运行成功，输出仅显示在确认终端",
-            Stage::Failed => "脚本运行失败，详情仅显示在确认终端",
+            Stage::Success => "隔离运行成功",
+            Stage::Failed => "脚本运行失败",
         }
     }
 }
 
 pub fn enabled(c: &V, who: Who) -> bool {
-    c["scripts"] == true && tools::can_create(c, who)
+    tools::permissions::script(c, who)
 }
 fn snapshot(a: &App, name: &str) -> R<(String, String)> {
     if !name.ends_with(".py") {
@@ -81,7 +85,18 @@ fn snapshot(a: &App, name: &str) -> R<(String, String)> {
     Ok((body, field(&hash, "sha256").into()))
 }
 
+#[cfg(test)]
 pub fn request(a: &App, chat: i64, who: Who, name: &str) -> R<String> {
+    request_checked(a, chat, who, name, None)
+}
+
+pub fn request_checked(
+    a: &App,
+    chat: i64,
+    who: Who,
+    name: &str,
+    expected_digest: Option<&str>,
+) -> R<String> {
     let _guard = a.dispatch.lock().unwrap();
     let (cfg, active) = {
         let d = a.db();
@@ -92,10 +107,13 @@ pub fn request(a: &App, chat: i64, who: Who, name: &str) -> R<String> {
     }
     let mut slot = a.review.lock().unwrap();
     if slot.as_ref().is_some_and(Review::active) {
-        return Err("已有待处理脚本，请先在终端处理".into());
+        return Err("已有待处理脚本，请先处理".into());
     }
     let (_, digest) = snapshot(a, name)
         .map_err(|_| "请检查工作区脚本，须为非空且不超过 16 KiB 的普通 .py 文本文件")?;
+    if expected_digest.is_some_and(|hash| hash != digest) {
+        return Err("本轮创建的脚本已变化，未提交执行申请".into());
+    }
     let mut bytes = [0; 16];
     getrandom::getrandom(&mut bytes).map_err(|_| "随机数不可用")?;
     let ticket = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -107,6 +125,7 @@ pub fn request(a: &App, chat: i64, who: Who, name: &str) -> R<String> {
         digest,
         started: Instant::now(),
         stage: Stage::Pending,
+        result: None,
     };
     let status = entry.description();
     *slot = Some(entry);
@@ -120,18 +139,19 @@ pub fn status(a: &App, chat: i64, who: Who) -> String {
         .into()
 }
 
-// Called only by the local endpoint. No subprocess is started by the HTTP service.
+// Revalidate the single-use ticket, current permissions and file digest under dispatch.
 pub fn local(a: &App, x: &V) -> R<V> {
     let _guard = a.dispatch.lock().unwrap();
-    let (cfg, chat) = {
-        let d = a.db();
-        (d.setting()?, d.active()?)
-    };
+    let d = a.db();
+    let (cfg, chat) = (d.setting()?, d.active()?);
     let mut slot = a.review.lock().unwrap();
     let req = slot.as_mut().ok_or("暂无待确认脚本")?;
     let op = field(x, "op");
     if op != "script_preview" && req.ticket != field(x, "ticket") {
         return Err("申请已变化，请重新查看".into());
+    }
+    if op == "script_result" {
+        return Ok(req.result.clone().unwrap_or(V::Null));
     }
     if !req.active() {
         return Err("申请已过期或已处理".into());
@@ -150,6 +170,8 @@ pub fn local(a: &App, x: &V) -> R<V> {
     }
     if op == "script_reject" {
         req.stage = Stage::Rejected;
+        let audit = d.begin_tool(chat, 0, req.who, "script_reject")?;
+        d.finish_tool(audit, true)?;
         a.live.lock().unwrap().notice = req.description().into();
         return Ok(json!({"ok":true}));
     }
@@ -160,7 +182,8 @@ pub fn local(a: &App, x: &V) -> R<V> {
     }
     match op {
         "script_preview" => Ok(
-            json!({"ticket":req.ticket,"name":req.name,"digest":digest,"source":body,"who":req.who.label()}),
+            json!({"ticket":req.ticket,"name":req.name,"digest":digest,"source":body,"who":req.who.label(),
+                "workspace_input":tools::permissions::workspace_input(&cfg,req.who)}),
         ),
         "script_claim" if field(x, "digest") == digest => {
             req.stage = Stage::Running;
@@ -180,6 +203,7 @@ fn abandoned_reviews_expire() {
         digest: String::new(),
         started: Instant::now() - PENDING,
         stage: Stage::Pending,
+        result: None,
     };
     assert!(!r.active());
     assert!(r.description().contains("过期"));

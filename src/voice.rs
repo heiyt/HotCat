@@ -10,7 +10,10 @@ use voice_core::{
     wake::Wake,
 };
 mod greeting;
+mod network;
+mod output;
 mod phase;
+pub(crate) use output::{notifications_enabled, SpeechQueue};
 pub use phase::Phase;
 pub(crate) mod realtime;
 struct Cat;
@@ -24,7 +27,7 @@ pub enum Control {
     Hang,
     Enroll,
 }
-pub struct Speech {
+struct Speech {
     pub rev: u64,
     pub text: String,
     pub mood: String,
@@ -34,39 +37,21 @@ struct Clip {
     speech: Speech,
     sound: R<(Vec<i16>, u32)>,
 }
-pub fn spawn(a: Arc<App>, control: Receiver<Control>, speech: Receiver<Speech>) {
-    let (tx, clips) = mpsc::sync_channel(3);
+pub fn spawn(a: Arc<App>, control: Receiver<Control>) {
     let t = a.clone();
-    thread::spawn(move || {
-        while let Ok(s) = speech.recv() {
-            if s.rev != t.rev.load(SeqCst) {
-                t.unsaid.fetch_sub(1, SeqCst);
-                continue;
-            }
-            let sound = if s.text.is_empty() {
-                Ok((vec![], 16000))
-            } else {
-                let cfg = t.db().setting();
-                cfg.and_then(|c| providers::synth(&c, &s.text))
-            };
-            if s.rev != t.rev.load(SeqCst) {
-                t.unsaid.fetch_sub(1, SeqCst);
-                continue;
-            }
-            if tx.send(Clip { speech: s, sound }).is_err() {
-                break;
-            }
-        }
-    });
+    thread::spawn(move || t.tts.synthesize(&t));
     thread::spawn(move || {
         while !a.stop_service.load(SeqCst) {
             let epoch = a.settings.load(SeqCst);
             let cfg = a.db().setting();
+            if !cfg.as_ref().is_ok_and(notifications_enabled) {
+                a.tts.clear_notices();
+            }
             let result = match cfg {
                 Ok(c) if c["voice"] == true && c["engine"] == "seeduplex" => {
                     realtime::run(&a, &c, epoch, &control)
                 }
-                Ok(c) if c["voice"] == true => run(&a, &c, epoch, &control, &clips),
+                Ok(c) if c["voice"] == true => run(&a, &c, epoch, &control),
                 _ => {
                     if matches!(
                         control.recv_timeout(Duration::from_millis(120)),
@@ -95,9 +80,6 @@ pub fn spawn(a: Arc<App>, control: Receiver<Control>, speech: Receiver<Speech>) 
                     .err()
                     .map(|e| e.to_string())
                     .unwrap_or_default();
-            }
-            while clips.try_recv().is_ok() {
-                a.unsaid.fetch_sub(1, SeqCst);
             }
             if let Ok(true) = result {
                 enroll(&a, epoch)
@@ -186,21 +168,42 @@ impl Stream {
             self.failed = true
         }
     }
-    fn finish(self, pcm: Vec<i16>) -> R<String> {
-        for chunk in pcm.chunks(voice_core::STREAM_CHUNK) {
-            if self.tx.send(Input::Audio(chunk.to_vec())).is_err() {
-                break;
+    fn finish(self, pcm: Vec<i16>, current: impl Fn() -> bool) -> R<String> {
+        use mpsc::{RecvTimeoutError, TrySendError};
+        // Include backpressure while sending the tail in the same deadline.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut input = pcm
+            .chunks(voice_core::STREAM_CHUNK)
+            .map(|s| Input::Audio(s.to_vec()))
+            .chain([Input::Finish]);
+        let mut next = input.next();
+        while current() {
+            if Instant::now() >= deadline {
+                return Err("识别等待超时".into());
+            }
+            if let Some(packet) = next.take() {
+                match self.tx.try_send(packet) {
+                    Ok(()) => {
+                        next = input.next();
+                        continue;
+                    }
+                    Err(TrySendError::Full(packet)) => next = Some(packet),
+                    Err(TrySendError::Disconnected(_)) => {}
+                }
+            }
+            match self.reply.recv_timeout(network::POLL) {
+                Ok(result) => {
+                    let text = result?;
+                    if self.failed {
+                        return Err("识别网络跟不上录音速度".into());
+                    }
+                    return Ok(text);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err("识别连接中断".into()),
             }
         }
-        let _ = self.tx.send(Input::Finish);
-        let txt = self
-            .reply
-            .recv_timeout(Duration::from_secs(20))
-            .map_err(|_| "识别等待超时")??;
-        if self.failed {
-            return Err("识别网络跟不上录音速度".into());
-        }
-        Ok(txt)
+        Err("识别已取消".into())
     }
 }
 struct Utterance {
@@ -208,19 +211,99 @@ struct Utterance {
     sample: Vec<i16>,
     stream: Option<Stream>,
 }
-fn recognize(c: &V, model: &Option<Speaker>, u: Utterance) -> R<(Who, String)> {
+fn recognize(
+    c: &V,
+    model: &Option<Speaker>,
+    u: Utterance,
+    current: impl Fn() -> bool,
+) -> R<(Who, String)> {
     let who = identity::classify(c, model, &u.sample)?;
-    if c["identity"] == "owner" && who != Who::Owner {
+    if !current() || (c["identity"] == "owner" && who != Who::Owner) {
         return Ok((who, String::new()));
     }
     let text = if c["asr"] == "doubao" {
         u.stream
             .unwrap_or_else(|| Stream::start(c))
-            .finish(u.audio)?
+            .finish(u.audio, current)?
     } else {
-        providers::transcribe(c, &u.audio)?
+        let cfg = c.clone();
+        network::request(&network::ASR, current, move || {
+            providers::transcribe(&cfg, &u.audio)
+        })?
     };
     Ok((who, text))
+}
+
+// Keep one ordered recognizer per audio session. A hangup, a chat switch or
+// dropping the session invalidates both queued and in-flight utterances.
+struct Recognizer {
+    call: Arc<AtomicU64>,
+    work: SyncSender<(u64, Utterance)>,
+    answers: Receiver<(u64, R<(Who, String)>)>,
+    pending: usize,
+}
+
+impl Recognizer {
+    fn new(cfg: V, net: Option<Speaker>) -> Self {
+        let (work, requests) = mpsc::sync_channel::<(u64, Utterance)>(3);
+        let (done, answers) = mpsc::channel();
+        let call = Arc::new(AtomicU64::new(0));
+        let active = call.clone();
+        thread::spawn(move || {
+            while let Ok((id, u)) = requests.recv() {
+                let current = || active.load(SeqCst) == id;
+                if !current() {
+                    continue;
+                }
+                let result = recognize(&cfg, &net, u, current);
+                if current() && done.send((id, result)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            call,
+            work,
+            answers,
+            pending: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.call.fetch_add(1, SeqCst);
+        self.pending = 0;
+    }
+
+    fn submit(&mut self, u: Utterance) -> R<()> {
+        self.work
+            .try_send((self.call.load(SeqCst), u))
+            .map_err(|_| "识别队列繁忙，请重试")?;
+        self.pending += 1;
+        Ok(())
+    }
+
+    fn take(&mut self) -> Option<R<(Who, String)>> {
+        loop {
+            match self.answers.try_recv() {
+                Ok((id, result)) if id == self.call.load(SeqCst) => {
+                    self.pending -= 1;
+                    return Some(result);
+                }
+                Ok(_) => continue,
+                Err(mpsc::TryRecvError::Disconnected) if self.pending > 0 => {
+                    self.reset();
+                    return Some(Err("语音识别线程已退出".into()));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for Recognizer {
+    fn drop(&mut self) {
+        self.reset();
+    }
 }
 fn matcher(c: &V) -> R<Option<Speaker>> {
     if c["identity"] == "open" {
@@ -257,18 +340,11 @@ fn chime(audio: &mut Audio<Cat>) -> R<()> {
     let beep: Vec<i16> = (0..1600)
         .map(|i| ((i as f32 * 0.27).sin() * 1200.) as i16)
         .collect();
-    audio.stop();
     audio.enqueue(&beep, 16000)?;
     Ok(())
 }
 
-fn run(
-    a: &Arc<App>,
-    c: &V,
-    epoch: u64,
-    control: &Receiver<Control>,
-    clips: &Receiver<Clip>,
-) -> R<bool> {
+fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> {
     let mut audio = Audio::<Cat>::open_filtered(None)?;
     let mut wake = Wake::new(field(c, "wake")).map_err(|e| e.to_string())?;
     let mut detector = Detector::new(None)?;
@@ -284,20 +360,9 @@ fn run(
     let mut seg = segment();
     let mut stream = None;
     let mut sample = vec![];
-    let (work, requests) = mpsc::sync_channel::<(u64, Utterance)>(3);
-    let (done, answers) = mpsc::channel();
-    let cfg = c.clone();
-    thread::spawn(move || {
-        while let Ok((id, u)) = requests.recv() {
-            if done.send((id, recognize(&cfg, &net, u))).is_err() {
-                break;
-            }
-        }
-    });
-    let mut call = 0u64;
+    let mut asr = Recognizer::new(c.clone(), net);
     let mut chat_epoch = a.chat_epoch.load(SeqCst);
     let mut discard_segment = false;
-    let mut pending = 0;
     let mut active = false;
     let mut wake_guard = WakeGuard::default();
     let greetings = greeting::Greetings::new(a.clone(), c.clone());
@@ -313,7 +378,7 @@ fn run(
     let pause = c["pause"].as_u64().unwrap_or(600) as usize / 20;
     let mut joined = String::new();
     let mut role = None;
-    while !a.stop_service.load(SeqCst) && a.settings.load(SeqCst) == epoch {
+    'frames: while !a.stop_service.load(SeqCst) && a.settings.load(SeqCst) == epoch {
         let Some(frame) = audio.read()? else {
             thread::sleep(Duration::from_millis(4));
             continue;
@@ -325,12 +390,14 @@ fn run(
             ready = true;
         }
         let current = a.chat_epoch.load(SeqCst);
-        if current != chat_epoch {
-            // Invalidate old recognitions without reopening the audio device.
-            // Discard the rest of a sentence that started in the previous chat.
+        let current_rev = a.rev.load(SeqCst);
+        if current != chat_epoch || current_rev != rev {
+            // A web stop or a new text turn also invalidates this capture, even
+            // when the chat did not change. Don't reuse a partial utterance.
             chat_epoch = current;
-            call += 1;
-            pending = 0;
+            rev = current_rev;
+            audio.stop();
+            asr.reset();
             discard_segment = seg.speaking() || seg.candidate();
             if !discard_segment {
                 seg = segment();
@@ -347,7 +414,7 @@ fn run(
         let timed_out = active
             && !playing
             && !busy
-            && pending == 0
+            && asr.pending == 0
             && !seg.speaking()
             && a.unsaid.load(SeqCst) == 0
             && last.elapsed() >= idle;
@@ -358,18 +425,22 @@ fn run(
         }
         if timed_out || matches!(cmd, Some(Control::Hang)) {
             let _guard = a.dispatch.lock().unwrap();
+            if timed_out && !matches!(cmd, Some(Control::Hang)) && a.rev.load(SeqCst) != rev {
+                continue;
+            }
             a.guest.lock().unwrap().clear();
             active = false;
             wake_guard.after_hangup(&mut wake);
             discard_segment = false;
             role = None;
-            call += 1;
-            pending = 0;
+            asr.reset();
             stream = None;
             seg = segment();
             joined.clear();
             sample.clear();
-            a.stop();
+            rev = a.stop();
+            audio.stop();
+            paused = None;
         } else if !active
             && (matches!(cmd, Some(Control::Call))
                 || (wake_guard.listen(playing) && wake.feed(&frame).map_err(|e| e.to_string())?))
@@ -382,25 +453,28 @@ fn run(
                 live.error.clear();
             }
             active = true;
-            call += 1;
+            asr.reset();
             last = Instant::now();
-            let n = a.stop();
-            if field(c, "tts_key").trim().is_empty() || field(c, "chat_key").trim().is_empty() {
-                chime(&mut audio)?;
-                cue = true;
-                rev = n;
+            if !terminal::host::summary(a).is_null() {
+                rev = a.rev.load(SeqCst);
+                terminal::host::announce(a, rev);
             } else {
-                greetings.start(a, n);
+                rev = a.stop();
+                audio.stop();
+                if field(c, "tts_key").trim().is_empty() || field(c, "chat_key").trim().is_empty() {
+                    chime(&mut audio)?;
+                    cue = true;
+                } else {
+                    greetings.start(a, rev);
+                }
             }
         }
         if a.rev.load(SeqCst) != rev {
-            rev = a.rev.load(SeqCst);
-            audio.stop();
-            paused = None;
+            continue;
         }
         if active {
             let voiced = detector.voiced(&frame, playing)?;
-            if voiced || playing || pending > 0 || busy || a.unsaid.load(SeqCst) > 0 {
+            if voiced || playing || asr.pending > 0 || busy || a.unsaid.load(SeqCst) > 0 {
                 last = Instant::now()
             }
             let change = seg.update(&frame, voiced, pause);
@@ -434,20 +508,26 @@ fn run(
                     sample: std::mem::take(&mut sample),
                     stream: stream.take(),
                 };
-                if work.try_send((call, u)).is_ok() {
-                    pending += 1;
-                } else {
-                    a.error("识别队列繁忙，请重试")
+                if let Err(e) = asr.submit(u) {
+                    a.error(e)
                 }
             }
         }
-        while let Ok((id, res)) = answers.try_recv() {
-            if id != call {
-                continue;
+        while let Some(res) = asr.take() {
+            // Host approval and speaker changes must see the same turn as the
+            // recording. A newer turn may have arrived since this frame began.
+            let _guard = a.dispatch.lock().unwrap();
+            if a.rev.load(SeqCst) != rev || a.chat_epoch.load(SeqCst) != chat_epoch {
+                continue 'frames;
             }
-            pending -= 1;
             match res {
                 Ok((who, text)) if !text.trim().is_empty() => {
+                    if terminal::host::voice(a, who, &text) {
+                        joined.clear();
+                        paused = None;
+                        audio.stop();
+                        continue;
+                    }
                     if role != Some(who) {
                         a.guest.lock().unwrap().reset_context();
                         joined.clear()
@@ -459,39 +539,35 @@ fn run(
                 _ => {}
             }
         }
-        if pending == 0 && !seg.speaking() && !seg.candidate() {
+        if asr.pending == 0 && !seg.speaking() && !seg.candidate() {
             if !joined.is_empty() {
                 paused = None;
                 audio.stop();
-                if let Err(e) = dialog::submit(
-                    a,
-                    &joined,
-                    role.unwrap_or(Who::Unknown),
-                    dialog::Origin::Voice(chat_epoch),
-                    false,
-                ) {
-                    a.error(e)
-                }
+                let submitted =
+                    dialog::submit_voice(a, &joined, role.unwrap_or(Who::Unknown), chat_epoch, rev);
                 joined.clear();
-                rev = a.rev.load(SeqCst);
+                // Adopt only our own turn. Reloading here could accidentally
+                // adopt a concurrent text request and keep the old capture.
+                match submitted {
+                    Ok(0) => continue,
+                    Ok(next) => rev = next,
+                    Err(e) => a.error(e),
+                }
             } else if let Some(saved) = paused.take() {
                 audio.resume_reply(saved);
             }
         }
-        if !audio.playing() && paused.is_none() && !seg.speaking() && pending == 0 {
-            let next = clips
-                .try_recv()
-                .ok()
-                .inspect(|_| {
-                    a.unsaid.fetch_sub(1, SeqCst);
-                })
-                .or_else(|| {
-                    if active && !seg.candidate() {
-                        greetings.take(a)
-                    } else {
-                        None
-                    }
-                });
+        if !audio.playing() && paused.is_none() && !seg.speaking() && asr.pending == 0 {
+            if !active && !busy && notifications_enabled(c) {
+                a.tts.standby(a, rev);
+            }
+            let next = a.tts.take(a).or_else(|| {
+                if active && !seg.candidate() {
+                    greetings.take(a)
+                } else {
+                    None
+                }
+            });
             if let Some(clip) = next {
                 if clip.speech.rev == a.rev.load(SeqCst) {
                     last = Instant::now();
@@ -501,7 +577,7 @@ fn run(
                         seg = segment();
                         active = false;
                         wake_guard.after_hangup(&mut wake);
-                        call += 1;
+                        asr.reset();
                     } else {
                         match clip.sound {
                             Ok((pcm, hz)) => {
@@ -523,7 +599,7 @@ fn run(
         l.phase = active.then(|| {
             Phase::classic(
                 seg.speaking(),
-                pending > 0 || !joined.is_empty(),
+                asr.pending > 0 || !joined.is_empty(),
                 l.who != Who::Admin.label() && (l.busy || a.unsaid.load(SeqCst) > 0),
                 l.speaking,
             )

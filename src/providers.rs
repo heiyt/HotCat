@@ -116,19 +116,19 @@ fn read_events(reader: impl Read, mut token: impl FnMut(&str) -> R<()>) -> R<Rep
     }
     Ok(reply)
 }
-pub fn chat(cfg: &V, msg: &[V], tools: Vec<V>, token: impl FnMut(&str) -> R<()>) -> R<Reply> {
+pub fn chat(cfg: &V, msg: &[V], tools: &[V], token: impl FnMut(&str) -> R<()>) -> R<Reply> {
     chat_with_timeout(cfg, msg, tools, token, Duration::from_secs(45))
 }
 pub fn chat_with_timeout(
     cfg: &V,
     msg: &[V],
-    tools: Vec<V>,
+    tools: &[V],
     token: impl FnMut(&str) -> R<()>,
     timeout: Duration,
 ) -> R<Reply> {
     let mut body = json!({"model":cfg["model"],"messages":msg,"stream":true});
     if !tools.is_empty() {
-        body["tools"] = V::Array(tools)
+        body["tools"] = V::Array(tools.to_vec())
     }
     let r = check(post(cfg, "chat")?.timeout(timeout).send_json(body))?;
     read_events(r.into_reader(), token)

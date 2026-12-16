@@ -10,25 +10,14 @@ fn state(a: &Arc<App>) -> R<V> {
 struct Fixture {
     app: Arc<App>,
     server: Server,
-    _speech: mpsc::Receiver<voice::Speech>,
 }
 impl Fixture {
     fn new() -> R<Self> {
         let server = Server::http("127.0.0.1:0")?;
         let store = db::Store::open(":memory:".as_ref())?;
         store.patch(&json!({"chat_key":"fixture","chat_url":format!("http://{}",server.server_addr()),"web":true}))?;
-        let (tts, speech) = mpsc::sync_channel(20);
-        let app = Arc::new(App::new(
-            store,
-            PathBuf::new(),
-            mpsc::sync_channel(1).0,
-            tts,
-        ));
-        Ok(Self {
-            app,
-            server,
-            _speech: speech,
-        })
+        let app = Arc::new(App::new(store, PathBuf::new(), mpsc::sync_channel(1).0));
+        Ok(Self { app, server })
     }
     fn exchange(&self, who: Who, text: &str, reply: &str) -> R<V> {
         let a = &self.app;
@@ -70,6 +59,107 @@ impl Fixture {
         );
         Ok(payload)
     }
+}
+
+#[test]
+fn incremental_snapshots_track_guest_changes_and_late_voice() -> R<()> {
+    let f = Fixture::new()?;
+    let a = &f.app;
+    let rev = a.rev.load(SeqCst);
+    a.stop();
+    assert_eq!(dialog::submit_voice(a, "过期", Who::Owner, 0, rev)?, 0);
+    let first = state(a)?;
+    assert_eq!(first["messages"], json!([]));
+    let delta = || request(a, json!({"op":"state","since":first["revision"]}));
+    let lite = delta()?;
+    assert_eq!(lite["unchanged"], true);
+    assert!(lite.get("messages").is_none());
+    assert!(lite.get("live").is_some());
+    a.guest.lock().unwrap().clear();
+    assert!(delta()?.get("messages").is_some());
+    let second = state(a)?;
+    a.db().remember("小猫")?;
+    assert_eq!(
+        request(a, json!({"op":"state","since":second["revision"]}))?["memories"][0]["text"],
+        "小猫"
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_voice_tool_output_is_never_spoken_or_executed() -> R<()> {
+    let raw="<｜｜DSML｜｜calls>\n<｜｜DSML｜｜invoke name=\"volume\"><｜｜DSML｜｜parameter name=\"value\" string=\"false\">-1";
+    for valid_retry in [true, false] {
+        let f = Fixture::new()?;
+        let a = &f.app;
+        a.db().patch(&json!({"volume":true}))?;
+        let chat = a.db().start("原问题", None)?;
+        a.db().reply(chat, raw, None, None, &[])?;
+        dialog::submit(
+            a,
+            "不要静音，调到最小",
+            Who::Owner,
+            dialog::Origin::Voice(0),
+            false,
+        )?;
+        for step in 0..if valid_retry { 3 } else { 2 } {
+            let mut req = f
+                .server
+                .recv_timeout(Duration::from_secs(4))?
+                .ok_or("未发送请求")?;
+            let q: V = serde_json::from_reader(req.as_reader())?;
+            assert!(!q["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .any(|m| field(m, "content").contains("DSML")));
+            assert!(!state(a)?["messages"].to_string().contains("DSML"));
+            assert!(a.tts.queued_text().is_empty());
+            let mut body = String::new();
+            let mut emit =
+                |d: V| body += &format!("data: {}\n\n", json!({"choices":[{"delta":d}]}));
+            if step == 0 || !valid_retry {
+                for c in raw.chars() {
+                    emit(json!({"content":c.to_string()}))
+                }
+            } else if step == 1 {
+                emit(json!({"content":"已经调好了。"}));
+                emit(
+                    json!({"tool_calls":[{"index":0,"id":"state","function":{"name":"system_info","arguments":"{}"}}]}),
+                );
+            } else {
+                emit(json!({"content":"查询完成。"}))
+            }
+            body += "data: [DONE]\n\n";
+            req.respond(Response::from_string(body))?;
+        }
+        for _ in 0..500 {
+            if a.inflight.load(SeqCst) == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let s = state(a)?;
+        assert_eq!(s["live"]["error"], "");
+        assert_eq!(s["live"]["busy"], false);
+        assert_eq!(
+            s["recentTools"].as_array().unwrap().len(),
+            usize::from(valid_retry)
+        );
+        let said = a.tts.queued_text();
+        if valid_retry {
+            assert_eq!(said, "查询完成。")
+        } else {
+            assert!(said.contains("没有执行"))
+        }
+        assert!(!s["messages"].to_string().contains("DSML"));
+        assert_eq!(
+            s["messages"].as_array().unwrap().last().unwrap()["content"],
+            said
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -354,6 +444,12 @@ fn voice_creates_without_overwriting_or_reading() -> R<()> {
     ] {
         assert!(call(Who::Owner, op, "覆盖").is_err());
     }
+    a.db().patch(&json!({"voice_read":true}))?;
+    assert_eq!(call(Who::Owner, "read_file", "")?, "原文");
+    assert!(call(Who::Guest, "read_file", "").is_err());
+    assert!(call(Who::Owner, "trash_file", "").is_err());
+    a.db().patch(&json!({"voice_create":false}))?;
+    assert!(call(Who::Owner, "read_file", "").is_err());
     assert_eq!(fs::read_to_string(root.join("note.txt"))?, "原文");
     fs::remove_file(root.join("note.txt"))?;
     fs::remove_dir(root.join(".staging"))?;
@@ -480,3 +576,100 @@ fn scripts_require_a_fresh_matching_review_and_authorized_identity() -> R<()> {
     fs::remove_dir(root)?;
     Ok(())
 }
+
+#[test]
+fn owner_only_may_speak_the_current_approval() -> R<()> {
+    let f = Fixture::new()?;
+    let a = &f.app;
+    let mut cfg = a.db().setting()?;
+    for key in ["files", "voice", "scripts", "host_review"] {
+        cfg[key] = json!(true)
+    }
+    cfg["identity"] = json!("identify");
+    a.db().save(&cfg)?;
+    let chat = a.db().start("test", None)?;
+    let other = a.clone();
+    let worker = thread::spawn(move || {
+        terminal::host::ask(
+            &other,
+            chat,
+            Who::Admin,
+            "printf ok",
+            other.rev.load(SeqCst),
+        )
+    });
+    for _ in 0..100 {
+        if !terminal::host::summary(a).is_null() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let pending = terminal::host::summary(a);
+    assert_eq!(field(&pending, "code").len(), 6);
+    let spoken = format!("确认执行{}", field(&pending, "code"));
+    for who in [Who::Guest, Who::Unknown] {
+        assert!(terminal::host::voice(a, who, &spoken));
+        assert_eq!(terminal::host::summary(a), pending);
+    }
+    assert!(terminal::host::voice(a, Who::Owner, "好的"));
+    assert_eq!(terminal::host::summary(a), pending);
+    assert!(terminal::host::voice(a, Who::Owner, "取消执行"));
+    assert!(worker.join().unwrap().is_err());
+    assert!(!terminal::host::voice(a, Who::Owner, &spoken));
+    Ok(())
+}
+
+// Shared voice fixtures at the boundary immediately after recognition.
+fn answer(f: &Fixture, delta: V) -> R<V> {
+    let mut req = f
+        .server
+        .recv_timeout(Duration::from_secs(12))?
+        .ok_or("模型未继续")?;
+    let body: V = serde_json::from_reader(req.as_reader())?;
+    let packet = json!({"choices":[{"delta":delta}]});
+    req.respond(Response::from_string(format!(
+        "data: {packet}\n\ndata: [DONE]\n\n"
+    )))?;
+    Ok(body)
+}
+fn submit(f: &Fixture, text: &str) -> R<()> {
+    let a = &f.app;
+    let rev = dialog::submit_voice(
+        a,
+        text,
+        Who::Owner,
+        a.chat_epoch.load(SeqCst),
+        a.rev.load(SeqCst),
+    )?;
+    assert_ne!(rev, 0);
+    Ok(())
+}
+fn done(f: &Fixture) -> R<V> {
+    let a = &f.app;
+    for _ in 0..500 {
+        if a.inflight.load(SeqCst) == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let s = state(a)?;
+    assert_eq!(s["live"]["busy"], false);
+    assert_eq!(s["live"]["error"], "");
+    Ok(s["messages"].as_array().unwrap().last().unwrap().clone())
+}
+fn script_fixture() -> R<Fixture> {
+    let f = Fixture::new()?;
+    f.app.db().patch(
+        &json!({"tools":true,"scripts":true,"files":true,"host_review":true,
+        "script_mode":"auto","voice_create":true,"voice_read":true}),
+    )?;
+    Ok(f)
+}
+fn call(n: &str, args: V) -> V {
+    json!({"tool_calls":[{"index":0,"id":n,"type":"function","function":{"name":n,"arguments":args.to_string()}}]})
+}
+
+#[path = "command_tests.rs"]
+mod command_tests;
+#[path = "drawing_tests.rs"]
+mod drawing_tests;

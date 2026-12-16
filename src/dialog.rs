@@ -4,65 +4,11 @@ mod policy;
 mod session;
 pub use session::{record_guest, GuestSession};
 
-pub fn clean(s: &str, final_part: bool) -> (String, String, u8) {
-    let mut plain = String::new();
-    let mut rest = s;
-    let mut mood = "neutral".to_string();
-    let mut level = 0;
-    while let Some(i) = rest.find(['[', '【', '［']) {
-        plain.push_str(&rest[..i]);
-        rest = &rest[i..];
-        let Some(j) = rest.find([']', '】', '］']) else {
-            if final_part || rest.len() > 80 {
-                plain.push_str(rest)
-            }
-            rest = "";
-            break;
-        };
-        let end = j + rest[j..].chars().next().unwrap().len_utf8();
-        let raw = rest[rest.chars().next().unwrap().len_utf8()..j]
-            .trim()
-            .to_ascii_lowercase();
-        let (k, v) = raw.split_once([':', '：']).unwrap_or((&raw, "55"));
-        if matches!(
-            k.trim(),
-            "neutral"
-                | "happy"
-                | "sad"
-                | "playful"
-                | "curious"
-                | "sleepy"
-                | "angry"
-                | "surprised"
-                | "thinking"
-                | "sweet"
-                | "comfort"
-        ) && !rest[end..].starts_with('(')
-            && v.trim().parse::<u16>().is_ok()
-        {
-            mood = k.trim().into();
-            level = v.trim().parse::<u16>().unwrap().min(100) as u8;
-        } else if raw == "happiness?" {
-            let t = rest[end..].trim_start();
-            if let Some(next) = t
-                .strip_prefix("Let me pick:")
-                .or_else(|| t.strip_prefix("letmepick:"))
-            {
-                rest = next.trim_start();
-                continue;
-            }
-            if !final_part && t.len() < 16 {
-                rest = "";
-                break;
-            }
-        } else {
-            plain.push_str(&rest[..end])
-        }
-        rest = &rest[end..];
-    }
-    plain.push_str(rest);
-    (plain, mood, level)
-}
+mod executor;
+mod model;
+mod output;
+mod recovery;
+pub use output::{attachment_notice, clean, history_text, invalid_notice};
 
 struct Turn {
     app: Arc<App>,
@@ -70,6 +16,7 @@ struct Turn {
     who: Who,
     voice: bool,
     chat: i64,
+    user_msg: Option<i64>,
     job: i64,
     scheduled: bool,
     start: i64,
@@ -96,198 +43,121 @@ impl Turn {
         }
     }
     fn run(&self, cfg: V, history: Vec<V>, output_name: &str) -> R<String> {
-        let a = &self.app;
-        let prompt = self.prompt(&cfg, output_name)?;
+        let prompt = self.prompt(
+            &cfg,
+            output_name,
+            history.last().map_or("", |v| field(v, "content")),
+        )?;
         // Capture the answer visible at submission. Later chat changes cannot retarget a save.
         let previous = history
             .iter()
             .rev()
             .find(|m| m["role"] == "assistant")
             .map(|m| m["content"].clone());
-        let mut files = Vec::new();
-        let mut write_error: Option<String> = None;
-        let mut queued = false;
-        let mut msgs = vec![json!({"role":"system","content":prompt})];
+        let mut actions = executor::Actions::default();
+        let auto =
+            cfg["script_mode"] == "auto" && terminal::enabled(&cfg, self.who) && self.job == 0;
         let linked = history
             .last()
             .is_some_and(|m| field(m, "content").contains("https://"));
-        let mut sources = sources::Sources::default();
-        let web_enabled = tools::catalog(&cfg, self.who, self.voice)
-            .iter()
-            .any(|t| t["function"]["name"] == "search");
-        let base = field(&msgs[0], "content").to_owned();
-        msgs.extend(history);
-        let mut goodbye = false;
-        let mut untrusted = false;
-        let mut external = false;
-        let mut tool_failure: Option<String> = None;
-        let mut tool_succeeded = false;
-        let mut receipts = std::collections::HashMap::<String, String>::new();
-        for step in 0..6 {
+        let mut model = model::Conversation::new(&cfg, prompt, history);
+        let catalog = self.available_tools(&cfg, output_name, previous.is_some());
+        let web_enabled = catalog.iter().any(|t| t["function"]["name"] == "search");
+        let limit = cfg["turn_steps"].as_u64().unwrap_or(6).clamp(2, 12) as usize;
+        for step in 0..limit {
             self.check()?;
-            let mut tools = if step == 5 || goodbye || untrusted || queued {
-                vec![]
-            } else {
-                self.available_tools(&cfg, output_name, previous.is_some())
-            };
-            if external {
-                tools.retain(|t| {
-                    matches!(
-                        field(&t["function"], "name"),
-                        "read_page" | "search" | "save_file"
-                    )
-                });
-            }
-            // Keep keyword queries on search first instead of letting the model guess URLs.
-            if !linked && !sources.has_search() {
-                tools.retain(|t| t["function"]["name"] != "read_page");
-            }
-            if sources.attempted() {
-                msgs[0]["content"] = json!(format!("{base} {}", sources.guidance()));
-            }
-            let allowed = tools
+            let tools: Vec<_> = catalog
                 .iter()
-                .map(|f| field(&f["function"], "name").to_string())
-                .collect::<Vec<_>>();
-            let mut pending = String::new();
-            let mut sent = 0;
-            let r = providers::chat(&cfg, &msgs, tools, |token| {
-                self.check()?;
-                pending.push_str(token);
-                if pending.len() > 64000 {
-                    return Err("回复超过单轮限制".into());
-                }
-                if self.job == 0 && write_error.is_none() {
-                    let (text, mood, strength) = clean(&pending, false);
-                    let mut live = a.live.lock().unwrap();
-                    if live.turn == self.rev {
-                        live.draft = text.clone();
+                .filter(|t| {
+                    let name = field(&t["function"], "name");
+                    step + 1 < limit
+                        && actions.allows(name)
+                        && (name != "read_page" || actions.allows_page(linked))
+                })
+                .cloned()
+                .collect();
+            let answer = model.next(self, &actions, tools, step == 0)?;
+            let (body, sent) = match answer {
+                model::Step::Calls(calls) => {
+                    for call in calls {
+                        let (name, args) = call.resolve(previous.as_ref())?;
+                        let result = actions.call(self, step, name, args, auto)?;
+                        model.receipt(call.id, result);
                     }
-                    drop(live);
-                    if self.voice
-                        && !text.is_empty()
-                        && text.get(sent..).is_some_and(|s| {
-                            s.chars().count() >= 100
-                                || s.ends_with(['。', '！', '？', '\n', '!', '?'])
-                        })
-                    {
-                        a.say(self.rev, &text[sent..], &mood, strength)?;
-                        sent = text.len();
-                    }
-                }
-                Ok(())
-            })?;
-            self.check()?;
-            if r.tools.is_empty() {
-                let (mut text, mood, strength) = clean(&r.text, true);
-                if let Some(problem) = write_error {
                     if self.job > 0 {
-                        return Err(problem.into());
-                    }
-                    text = problem;
-                }
-                if text.trim().is_empty() {
-                    return Err("模型返回空内容，请检查配置".into());
-                }
-                if self.job > 0 && !tool_succeeded {
-                    if let Some(reason) = tool_failure {
-                        return Err(reason.into());
-                    }
-                }
-                self.commit(&text, web_enabled.then_some(&sources), files, output_name)?;
-                if self.voice {
-                    a.say(
-                        self.rev,
-                        text.get(sent..).unwrap_or_default(),
-                        &mood,
-                        strength,
-                    )?;
-                    if goodbye {
-                        a.finish(self.rev)?;
-                    }
-                }
-                return Ok(text);
-            }
-            msgs.push(json!({"role":"assistant","content":r.text,"tool_calls":r.tools}));
-            for tool in r.tools {
-                self.check()?;
-                let n = field(&tool["function"], "name");
-                if !allowed.iter().any(|name| name == n) {
-                    return Err("模型请求了当前未授权的功能".into());
-                }
-                if queued {
-                    return Err("工作已入队，请到任务中心查看".into());
-                }
-                if untrusted {
-                    return Err("读取外部数据后需新一轮确认才能执行其他操作".into());
-                }
-                if external && !matches!(n, "read_page" | "search" | "save_file") {
-                    return Err("外部网页不能触发系统操作".into());
-                }
-                external |= matches!(n, "read_page" | "search");
-                untrusted = matches!(n, "read_file" | "job_history");
-                let mut args: V = serde_json::from_str(field(&tool["function"], "arguments"))?;
-                let n = if n == "save_last_reply" {
-                    args = json!({"name":field(&args,"name"),"content":previous.as_ref().ok_or("没有可保存的上一条回复")?});
-                    "save_file"
-                } else {
-                    n
-                };
-                if self.job > 0
-                    && !a
-                        .db()
-                        .progress(self.job, "执行中", &format!("步骤 {} · {n}", step + 1))?
-                {
-                    return Err("已取消".into());
-                }
-                let key = format!("{n}{args}");
-                let result = if let Some(s) = receipts.get(&key) {
-                    s.clone()
-                } else {
-                    self.check()?;
-                    let outcome =
-                        tools::execute(a, self.who, self.voice, n, &args, self.start, self.chat);
-                    sources.record(n, &args, &outcome);
-                    match outcome {
-                        Ok(s) => {
-                            tool_succeeded = true;
-                            if matches!(
-                                n,
-                                "background" | "condition" | "device_schedule" | "request_script"
-                            ) {
-                                queued = true;
-                            }
-                            if matches!(n, "save_file" | "update_file") {
-                                files.push(serde_json::from_str::<V>(&s)?);
-                                write_error = None;
-                            }
-                            if n == "goodbye" {
-                                goodbye = true
-                            }
-                            receipts.insert(key, s.clone());
-                            s
-                        }
-                        Err(e) => {
-                            let message = format!("工具未完成：{e}");
-                            if matches!(n, "save_file" | "update_file") {
-                                write_error = Some(format!("文件未保存 · {e}"));
-                            }
-                            if self.job > 0 {
-                                let reason = format!("{n} · {message}");
-                                a.db().progress(self.job, "执行中", &reason)?;
-                                tool_failure = Some(reason);
-                            }
-                            if matches!(n, "search" | "read_page") {
-                                receipts.insert(key, message.clone());
-                            }
-                            message
+                        if let Some(reason) = actions.skipped {
+                            return Err(reason.into());
                         }
                     }
-                };
-                msgs.push(json!({"role":"tool","tool_call_id":tool["id"],"content":result}));
-            }
+                    continue;
+                }
+                model::Step::Text { body, sent } => (body, sent),
+            };
+            return self.deliver(body, sent, actions, web_enabled, output_name);
         }
         Err("本轮已达到工具调用上限".into())
+    }
+    fn deliver(
+        &self,
+        body: String,
+        sent: usize,
+        actions: executor::Actions,
+        web_enabled: bool,
+        output_name: &str,
+    ) -> R<String> {
+        let a = &self.app;
+        let (mut text, mood, strength) = clean(&body, true);
+        if let Some(problem) = actions.write_error {
+            if self.job > 0 {
+                return Err(problem.into());
+            }
+            text = if actions.command.last().is_some() || actions.skipped.is_some() {
+                format!("{problem}。{text}")
+            } else {
+                problem
+            };
+        } else if !actions.device.is_empty()
+            && actions.command.last().is_none()
+            && actions.skipped.is_none()
+            && (actions.failure.is_some() || text.is_empty() || text == output::invalid())
+        {
+            text = actions.device.join("。");
+        }
+        if text.trim().is_empty() {
+            return Err("模型返回空内容，请检查配置".into());
+        }
+        if self.job > 0 && !actions.succeeded {
+            if let Some(reason) = actions.failure {
+                return Err(reason.into());
+            }
+        }
+        self.commit(
+            &text,
+            web_enabled.then_some(&actions.sources),
+            actions.files,
+            &actions.notices,
+            output_name,
+        )?;
+        if self.voice {
+            a.say(
+                self.rev,
+                text.get(sent..).unwrap_or_default(),
+                &mood,
+                strength,
+            )?;
+            if actions.goodbye {
+                a.finish(self.rev)?
+            }
+        }
+        Ok(text)
+    }
+    fn clear_draft(&self) {
+        if self.job == 0 {
+            let mut l = self.app.live.lock().unwrap();
+            if l.turn == self.rev {
+                l.draft.clear()
+            }
+        }
     }
 }
 pub enum Origin {
@@ -296,11 +166,34 @@ pub enum Origin {
 }
 
 pub fn submit(a: &Arc<App>, text: &str, who: Who, origin: Origin, background: bool) -> R<u64> {
+    submit_inner(a, text, who, origin, background, None)
+}
+pub fn submit_voice(a: &Arc<App>, text: &str, who: Who, epoch: u64, expected_rev: u64) -> R<u64> {
+    submit_inner(
+        a,
+        text,
+        who,
+        Origin::Voice(epoch),
+        false,
+        Some(expected_rev),
+    )
+}
+fn submit_inner(
+    a: &Arc<App>,
+    text: &str,
+    who: Who,
+    origin: Origin,
+    background: bool,
+    expected_rev: Option<u64>,
+) -> R<u64> {
     let text = text.trim();
     if text.is_empty() || text.len() > 12000 {
         return Err("消息为空或超过限制".into());
     }
     let _guard = a.dispatch.lock().unwrap();
+    if expected_rev.is_some_and(|rev| rev != a.rev.load(SeqCst)) {
+        return Ok(0);
+    }
     let voice = match origin {
         Origin::Voice(epoch) if epoch != a.chat_epoch.load(SeqCst) => return Ok(0),
         Origin::Voice(_) => true,
@@ -312,7 +205,7 @@ pub fn submit(a: &Arc<App>, text: &str, who: Who, origin: Origin, background: bo
     if a.inflight.load(SeqCst) >= 5 {
         return Err("等待中的请求过多，请稍后重试".into());
     }
-    let (cfg, chat, history) = {
+    let (cfg, chat, user_msg, history) = {
         let d = a.db();
         let cfg = d.setting()?;
         if field(&cfg, "chat_key").trim().is_empty() {
@@ -323,7 +216,7 @@ pub fn submit(a: &Arc<App>, text: &str, who: Who, origin: Origin, background: bo
             if background && text.len() > 4096 {
                 return Err("后台任务指令过长".into());
             }
-            let chat = d.start(text, voice.then_some(who))?;
+            let (chat, msg) = d.start_turn(text, voice.then_some(who))?;
             if background {
                 d.create_plan(
                     &db::Plan {
@@ -336,14 +229,14 @@ pub fn submit(a: &Arc<App>, text: &str, who: Who, origin: Origin, background: bo
                 )?;
                 return Ok(0);
             }
-            (cfg, chat, d.history(chat, 24)?)
+            (cfg, chat, Some(msg), d.history(chat, 24)?)
         } else {
-            let (chat, history) =
+            let (chat, msg, history) =
                 a.guest
                     .lock()
                     .unwrap()
                     .begin(&d, who, text, cfg["save_guest_voice"] == true)?;
-            (cfg, chat, history)
+            (cfg, chat, msg, history)
         }
     };
     let rev = a.stop();
@@ -362,25 +255,35 @@ pub fn submit(a: &Arc<App>, text: &str, who: Who, origin: Origin, background: bo
         who,
         voice,
         chat,
+        user_msg,
         job: 0,
         scheduled: false,
         start: db::now(),
     };
-    thread::spawn(move || {
-        let result = t.run(cfg, history, "");
-        let a = &t.app;
-        a.inflight.fetch_sub(1, SeqCst);
-        {
-            let mut l = a.live.lock().unwrap();
-            if l.turn == rev {
-                l.busy = false;
-                l.draft.clear();
-                if let Err(e) = result {
-                    l.error = e.to_string()
+    if let Err(e) = thread::Builder::new()
+        .name(format!("chat-{rev}"))
+        .spawn(move || {
+            let result = t.run(cfg, history, "");
+            let a = &t.app;
+            a.inflight.fetch_sub(1, SeqCst);
+            {
+                let mut l = a.live.lock().unwrap();
+                if l.turn == rev {
+                    l.busy = false;
+                    l.draft.clear();
+                    if let Err(e) = result {
+                        l.error = e.to_string()
+                    }
                 }
             }
-        }
-    });
+        })
+    {
+        a.inflight.fetch_sub(1, SeqCst);
+        let mut l = a.live.lock().unwrap();
+        l.busy = false;
+        l.error = format!("无法启动对话线程：{e}");
+        return Err(l.error.clone().into());
+    }
     Ok(rev)
 }
 pub fn execute_job(a: &Arc<App>, work: &db::Work) -> R<String> {
@@ -396,6 +299,7 @@ pub fn execute_job(a: &Arc<App>, work: &db::Work) -> R<String> {
         },
         voice: false,
         chat: work.chat,
+        user_msg: None,
         job: work.id,
         scheduled: work.scheduled,
         start: db::now(),
@@ -426,3 +330,6 @@ fn labels() {
     assert_eq!(clean("a[0] [sad:", false).0, "a[0] ");
     assert_eq!(clean("好了【happy：50】", true).0, "好了");
 }
+
+#[cfg(test)]
+mod reliability_tests;

@@ -3,6 +3,7 @@
 <body><div id="shell">
 <header><div class="brand"><svg width="37" height="36" viewBox="0 0 40 40" aria-hidden="true"><path fill="#f48851" d="M2 22 4 3Q5 1 16 8H24Q35 1 36 3L38 22Q38 37 20 37T2 22"/><path d="M11 18v4m18-4v4m-13 3q4 5 8 0" fill="none" stroke="#422e32" stroke-linecap="round" stroke-width="3"/></svg><strong id="name">热猫</strong><span id="status">连接中</span></div><nav id="nav"></nav></header>
 <div id="banner" role="status" hidden></div>
+<button type="button" id="pendingApproval" class="accent" hidden></button>
 <main>
 <section id="chat" class="chat">
 <aside id="side">
@@ -47,7 +48,7 @@
  <div id="jobFilters" role="group" aria-label="筛选任务"></div>
  <div id="jobs"></div>
 </section>
-<section hidden id="devices" class="pane"><h1>设备</h1><div id="hardware"></div><button id="refresh">读取系统状态</button><pre id="stats"></pre></section>
+<section hidden id="devices" class="pane"><h1>设备</h1><div id="hardware"></div><button id="refresh">读取系统状态</button><pre id="stats"></pre><details><summary>最近的工具调用</summary><p>按对话轮次查看调用时间、身份、工具、状态和失败原因。这里不记录命令、参数或输出。</p><div id="activity"></div></details></section>
 <section hidden id="settings" class="pane"><div class="settingsTop"><h1>设置</h1><button type="button" id="collapsePrefs" class="flat" disabled>全部收起</button><button hidden id="logout" class="flat">退出这台手机</button></div><form id="prefs"></form><div id="identityPanel"><p id="finger"></p><div class="row"><button type="button" id="enroll">录入我的声音</button><button type="button" id="clear">删除声纹</button></div></div></section>
 </main></div>
 <dialog id="login"><h2>连接你的热猫</h2><p id="loginHint">在运行热猫的主机上执行 <code>hotcat url</code>，打开完整链接或输入 # 后的访问令牌。</p><p role="alert" id="loginError"></p><form method="dialog" id="unlock"><input aria-label="访问令牌" type="password" autocomplete="off" required><button class="accent">连接</button></form></dialog>

@@ -6,11 +6,11 @@ const groups=[
  ['语音识别',{asr:'识别服务',asr_key:'API Key',asr_url:'识别接口',asr_model:'识别模型',pause:'停顿断句（毫秒）'},'classic'],
  ['语音合成',{tts_url:'合成接口',tts_model:'合成模型',speaker:'音色 ID',tts_key:'API Key'},'classic'],
  ['声纹与身份',{identity:'身份判断'},'classic'],
- ['对话模型',{chat_url:'对话接口',model:'模型名',chat_key:'API Key'}],
+ ['对话模型',{chat_url:'对话接口',model:'模型名',chat_key:'API Key',turn_steps:'每轮模型步数上限'}],
  ['角色与记忆',{name:'机器人名称',persona:'性格和语气',auto_memory:'允许自动记忆'}],
  ['系统与通知',{tools:'启用工具调用',volume:'允许音量、静音和亮度控制',notify:'待唤醒时语音通知',serial:'串口（留空模拟）'}],
- ['终端工具',{terminal:'允许只读系统查询',scripts:'允许申请运行 Python 脚本'}],
- ['文件与联网',{files:'启用工作区和文字读写',voice_create:'允许主人语音新建文件',edit:'允许修改与移入回收区',web:'联网搜索和读取公开网页',guest_search:'允许访客语音搜索公开资料',search_url:'自定义搜索地址（留空使用必应）'}]
+ ['终端工具',{execution:'执行权限',host_review:'允许申请主机命令'}],
+ ['文件与联网',{files:'启用工作区和文字读写',voice_create:'允许主人语音新建文件',voice_read:'允许主人语音读取已有文件',edit:'允许修改与移入回收区',web:'联网搜索和读取公开网页',guest_search:'允许访客语音搜索公开资料',search_url:'自定义搜索地址（留空使用必应）'}]
 ];
 // The first field of each group is also its stable navigation key.
 const prefIcons={
@@ -22,7 +22,7 @@ const prefIcons={
  chat_url:'M7 18l-4 3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3zM8 9h8m-8 4h5',
  name:'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
  tools:'M4 6h8m4 0h4M4 12h3m4 0h9M4 18h10m4 0h2M12 4v4M8 10v4m7 2v4',
- terminal:'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM7 9l3 3-3 3m6 0h4',
+ execution:'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM7 9l3 3-3 3m6 0h4',
  files:'M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18'
 };
 function prefSummary(key,title){
@@ -46,18 +46,20 @@ function refreshSummaries(form){
   [f.chat_url,f.model.value||'待配置'],
   [f.namedItem('name'),f.namedItem('name').value],
   [f.tools,f.tools.checked?'工具已开启':'工具已关闭'],
-  [f.terminal,!f.tools.checked?'工具已关闭':f.scripts.checked?(f.files.checked?'脚本需确认':'需开启工作区'):f.terminal.checked?'只读':'已关闭'],
+  [f.execution,!f.tools.checked?'工具已关闭':selected(f.execution)],
   [f.files,[f.files.checked?'工作区':'',f.web.checked?'联网':''].filter(Boolean).join(' · ')||'已关闭']
  ];
  for(const [control,text] of choices)control.closest('details').querySelector('summary small').textContent=text;
 }
 const hints={
- terminal:'需开启工具调用。仅登录文字和经典主人语音可查磁盘、内存、系统版本、运行时间等。结果会发送给对话模型。',
- scripts:'需开启工具调用和工作区。主人语音还需开启语音新建文件。仅支持 .py 文件，在本机或 SSH 执行 hotcat review 逐次确认。离线运行，输出只显示在终端。',
+ turn_steps:'2 到 12，默认 6。最后一步用于回答，每步可能产生模型费用。格式异常时最多额外重试一次。',
+ execution:'需开启工具调用和工作区。自动模式允许已登录文字和授权主人语音读取工作区快照、生成文件并运行离线 Python，输出将发给模型。确认模式可在聊天中审核源码。',
+ host_review:'仅在确认或自动模式生效。每条命令需网页确认或主人声纹加六位码确认。声纹可能误识别。它将以服务账号在真实系统执行，可能读取私人文件、联网或删改资料。输出会发给模型。',
  voice:'进入语音页会开启主机麦克风，切换页面后仍可唤醒。',
  save_guest_voice:'仅保存访客问答文字，关闭后仅在本次通话中可见。',
  volume:'允许登录后的文字聊天和经典模式主人语音直接控制，也可按时间或条件执行。执行前重新检查权限。',
- voice_create:'需要开启工作区和声纹识别。主人语音只能新建，不能覆盖或删除。纯豆包通话没有工具权限。',
+ voice_create:'需要开启工作区和声纹识别。不能覆盖或删除已有文件。纯豆包通话没有工具权限。',
+ voice_read:'需先允许主人语音新建文件。开启后可列出、读取已有文件，自动脚本可使用工作区快照。文件内容可能发送给对话模型。',
  seed_key:'使用火山引擎豆包实时语音交互的密钥，与经典模式识别密钥分别保存。连接固定到豆包服务，模型 1.2.6.1，使用可能计费。',
  chat_url:'供文字聊天、经典语音和模型任务使用。纯豆包通话不调用这里的模型。'
 };
@@ -70,7 +72,7 @@ function refreshMode(form){
  }
  refreshSummaries(form);
  for(const key of ['asr_model','asr_url'])form.elements[key].closest('label').hidden=form.elements.asr.value!=='file';
- for(const key of ['voice_create','guest_search','notify']){
+ for(const key of ['voice_create','voice_read','guest_search','notify']){
   const label=form.elements[key].closest('label');
   label.hidden=seed;
   if(hints[key])label.nextElementSibling.hidden=seed;
@@ -79,11 +81,14 @@ function refreshMode(form){
  $('engineHint').textContent=seed?'纯豆包 · 唤醒后实时发送通话音频，识别、对话和声音都由豆包完成。所有人按访客处理，不使用声纹、私人记忆、工具或语音通知。':'经典模式 · 分别选择识别、对话和语音合成服务。识别为主人后可以使用授权的工具。';
 }
 function makePrefs(c){
- prefs={initial:c,dirty:false};
+ const raw=c;
+ c={...c,execution:c.scripts?c.script_mode:c.terminal?'read':'off'};
+ prefs={initial:c,dirty:false,raw};
  const f=$('prefs'),identity=$('identityPanel');
  const expanded=f.querySelector('details[open]')?.dataset.key;
  f.replaceChildren();
  const choices={
+  execution:[['off','关闭'],['read','只读查询'],['review','隔离运行 · 逐次确认'],['auto','隔离运行 · 自动执行']],
   engine:[['classic','经典模式'],['seeduplex','纯豆包 · 实时语音']],
   seed_voice:seedVoices,
   asr:[['doubao','豆包 · 流式识别'],['file','HTTP · 文件识别']],
@@ -154,6 +159,17 @@ function initSettings(){
    if(el.type==='password'&&!v)continue;
    if(v!==prefs.initial[el.name])value[el.name]=v;
   }
+  if(value.execution){
+   const mode=value.execution;
+   if(mode==='auto'&&!confirm('允许模型自动读取工作区文件快照、运行隔离脚本并将输出发给模型？主机命令仍需逐次确认。'))return;
+   value.terminal=mode!=='off';value.scripts=['review','auto'].includes(mode);
+   value.script_mode=mode==='auto'?'auto':'review';delete value.execution;
+   if(!value.scripts){value.host_review=false;f.elements.host_review.checked=false}
+  }
+  if((value.scripts||value.host_review)&&(!f.elements.tools.checked||!f.elements.files.checked)){
+   note('请先启用工具调用和工作区');return;
+  }
+  if(f.elements.host_review.checked&&!['review','auto'].includes(f.elements.execution.value)){note('申请主机命令需要选择确认或自动模式');return}
   if(f.elements.engine.value==='seeduplex'&&!prefs.initial.seed_key&&!value.seed_key){
    note('请先填写豆包实时语音 API Key');f.elements.seed_key.closest('details').open=true;f.elements.seed_key.focus();return;
   }

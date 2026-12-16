@@ -146,3 +146,7 @@ dialog.pair button{min-height:44px}
 @media(max-width:600px){.settingsTop{padding:10px 0}.settingsTop h1{font-size:21px}#prefs details{margin-bottom:6px}#prefs summary{padding:10px 12px;gap:9px}#prefs summary strong{font-size:15px}#prefs summary small{font-size:12px}#prefs fieldset{padding:8px 10px}#prefs fieldset label{font-size:14px;gap:5px}#prefs input,#prefs select,#prefs textarea{font-size:16px}}
 #thresholdRow[hidden]{display:none}
 @media(max-width:370px){header{padding-inline:8px}nav{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:1px}nav button.flat{padding:7px 0;font-size:13px}#prefs summary{grid-template-columns:27px auto minmax(0,1fr) 10px;gap:7px}#prefs summary svg{width:27px;height:27px}}
+
+.assetRow{display:flex;align-items:center;gap:6px;max-width:100%;flex-wrap:wrap}.assetRow .fileLink{flex:1;min-width:0}
+.chatImage{display:block;width:auto;max-width:100%;max-height:55vh;border-radius:14px;object-fit:contain;cursor:zoom-in;margin:8px 0}
+.approval{border:1px solid #dfa858;overflow-wrap:anywhere}.approval pre{white-space:pre-wrap;word-break:break-all;direction:ltr;unicode-bidi:isolate}.approval .row{flex-wrap:wrap}

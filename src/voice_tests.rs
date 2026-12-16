@@ -1,4 +1,222 @@
 use super::*;
+use tiny_http::{Response, Server};
+
+fn test_app() -> R<Arc<App>> {
+    let d = db::Store::open(":memory:".as_ref())?;
+    Ok(Arc::new(App::new(
+        d,
+        PathBuf::new(),
+        mpsc::sync_channel(1).0,
+    )))
+}
+
+#[test]
+fn long_spoken_reply_and_goodbye_fit_without_blocking_the_model() -> R<()> {
+    let a = test_app()?;
+    let rev = a.rev.load(SeqCst);
+    let mut all = String::new();
+    for i in 0..160 {
+        let line = format!("{i}。{}", "说".repeat(100));
+        a.say(rev, &line, "neutral", 0)?;
+        all.push_str(&line);
+    }
+    a.finish(rev)?;
+    assert_eq!(a.tts.queued_text(), all);
+    assert_eq!(a.unsaid.load(SeqCst), 161);
+    let next = a.stop();
+    assert!(a.say(rev, "迟到的旧回复", "neutral", 0).is_err());
+    assert!(a.finish(rev).is_err());
+    assert_eq!(a.unsaid.load(SeqCst), 0);
+    a.say(next, "新回复", "happy", 45)?;
+    assert_eq!(a.tts.queued_text(), "新回复");
+    Ok(())
+}
+
+#[test]
+fn cancelling_asr_while_sending_a_full_stream_drops_the_socket() -> R<()> {
+    let (tx, _rx) = mpsc::sync_channel(1);
+    let (_done, reply) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut stream = Stream {
+        tx,
+        reply,
+        stop: stop.clone(),
+        failed: false,
+    };
+    stream.push(vec![0; 3200]);
+    let polls = AtomicUsize::new(0);
+    let result = stream.finish(vec![0; 3200], || polls.fetch_add(1, SeqCst) < 2);
+    assert_eq!(result.unwrap_err().to_string(), "识别已取消");
+    assert!(stop.load(SeqCst));
+    Ok(())
+}
+
+fn request(server: &Server) -> R<tiny_http::Request> {
+    Ok(server
+        .recv_timeout(Duration::from_secs(3))?
+        .ok_or("未收到请求")?)
+}
+
+#[test]
+fn late_transcript_cannot_cancel_a_text_turn_but_fresh_speech_can_interrupt() -> R<()> {
+    let a = test_app()?;
+    let server = Server::http("127.0.0.1:0")?;
+    a.db().patch(
+        &json!({"chat_url":format!("http://{}",server.server_addr()),
+        "chat_key":"fixture"}),
+    )?;
+    let epoch = a.chat_epoch.load(SeqCst);
+    let recorded = a.rev.load(SeqCst);
+    let typed = dialog::submit(
+        &a,
+        "文字提问",
+        Who::Admin,
+        dialog::Origin::Text(None),
+        false,
+    )?;
+    let delayed = request(&server)?;
+    assert_eq!(a.chat_epoch.load(SeqCst), epoch);
+    assert_eq!(
+        dialog::submit_voice(&a, "旧录音", Who::Owner, epoch, recorded)?,
+        0
+    );
+    assert_eq!(a.rev.load(SeqCst), typed);
+    assert!(a.live.lock().unwrap().busy);
+    let spoken = dialog::submit_voice(&a, "新的补充", Who::Owner, epoch, typed)?;
+    assert!(spoken > typed);
+    let mut next = request(&server)?;
+    let payload: V = serde_json::from_reader(next.as_reader())?;
+    assert_eq!(
+        payload["messages"].as_array().unwrap().last().unwrap()["content"],
+        "新的补充"
+    );
+    assert!(!payload["messages"].to_string().contains("旧录音"));
+    let reply = |text: &str| {
+        let chunk = json!({"choices":[{"delta":{"content":text}}]});
+        Response::from_string(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    };
+    next.respond(reply("新的答复。"))?;
+    delayed.respond(reply("过期答复。"))?;
+    let until = Instant::now() + Duration::from_secs(3);
+    while a.inflight.load(SeqCst) > 0 && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(a.inflight.load(SeqCst), 0);
+    assert_eq!(a.rev.load(SeqCst), spoken);
+    assert_eq!(a.tts.queued_text(), "新的答复。");
+    Ok(())
+}
+
+#[test]
+fn hung_up_asr_does_not_block_or_contaminate_next_call() -> R<()> {
+    let server = Server::http("127.0.0.1:0")?;
+    let cfg = json!({"asr_url":format!("http://{}",server.server_addr()),
+        "asr":"file","asr_key":"fixture","identity":"open"});
+    let mut asr = Recognizer::new(cfg, None);
+    let utterance = || Utterance {
+        audio: vec![0; 1600],
+        sample: vec![],
+        stream: None,
+    };
+    asr.submit(utterance())?;
+    let slow = request(&server)?;
+    asr.submit(utterance())?; // Still queued behind the delayed old request.
+    asr.reset();
+    asr.submit(utterance())?;
+    let next = request(&server)?;
+    next.respond(Response::from_string(r#"{"text":"新通话"}"#))?;
+    let timeout = Instant::now() + Duration::from_secs(3);
+    let result = loop {
+        if let Some(value) = asr.take() {
+            break value?;
+        }
+        assert!(Instant::now() < timeout);
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(result, (Who::Guest, "新通话".into()));
+    assert_eq!(asr.pending, 0);
+    slow.respond(Response::from_string(r#"{"text":"旧通话"}"#))?;
+    assert!(server.recv_timeout(Duration::from_millis(100))?.is_none());
+    assert!(asr.take().is_none());
+    Ok(())
+}
+
+fn await_clip(a: &App) -> R<Clip> {
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if let Some(clip) = a.tts.take(a) {
+            return Ok(clip);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Err("未生成朗读片段".into())
+}
+
+#[test]
+fn cancelled_synthesis_does_not_block_new_speech_or_drop_notifications() -> R<()> {
+    let a = test_app()?;
+    let server = Server::http("127.0.0.1:0")?;
+    a.db().patch(&json!({"voice":true,"notify":true,
+        "tts_url":format!("http://{}",server.server_addr()),"tts_key":"fixture"}))?;
+    let app = a.clone();
+    let worker = thread::spawn(move || app.tts.synthesize(&app));
+    let rev = a.rev.load(SeqCst);
+    a.say(rev, "旧回复", "neutral", 0)?;
+    let slow = request(&server)?;
+    a.live.lock().unwrap().active = true;
+    a.notice("提醒甲");
+    a.notice("提醒乙");
+    assert_eq!(a.unsaid.load(SeqCst), 1);
+    let rev = a.stop();
+    a.say(rev, "新回复", "happy", 50)?;
+    a.finish(rev)?;
+    let wav = || Response::from_data(voice_core::audio::wav(&[130; 1600]));
+    request(&server)?.respond(wav())?;
+    let clip = await_clip(&a)?;
+    assert_eq!(clip.speech.text, "新回复");
+    assert_eq!(clip.sound?.1, 16000);
+    assert!(await_clip(&a)?.speech.text.is_empty());
+    assert_eq!(a.unsaid.load(SeqCst), 0);
+    slow.respond(wav())?;
+    a.live.lock().unwrap().active = false;
+    a.tts.standby(&a, rev);
+    let interrupted = request(&server)?;
+    let rev = a.stop();
+    interrupted.respond(wav())?;
+    for expected in ["提醒甲", "提醒乙"] {
+        a.tts.standby(&a, rev);
+        request(&server)?.respond(wav())?;
+        let clip = await_clip(&a)?;
+        assert_eq!(clip.speech.text, expected);
+        assert_eq!(clip.speech.rev, rev);
+        assert!(clip.sound.is_ok());
+    }
+    a.tts.standby(&a, rev);
+    assert_eq!(a.unsaid.load(SeqCst), 0);
+    assert!(a.tts.take(&a).is_none());
+    a.stop_service.store(true, SeqCst);
+    worker.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn no_deferred_speech_when_voice_or_notifications_are_off_or_realtime() -> R<()> {
+    let a = test_app()?;
+    for settings in [
+        json!({"voice":false,"tts_key":"fixture"}),
+        json!({"voice":true,"notify":false}),
+        json!({"engine":"seeduplex","notify":true,"seed_key":"fixture"}),
+        json!({"engine":"classic","tts_key":""}),
+    ] {
+        a.db().patch(&settings)?;
+        a.notice("只在网页显示");
+        a.tts.standby(&a, a.rev.load(SeqCst));
+        assert_eq!(a.unsaid.load(SeqCst), 0);
+        assert_eq!(a.live.lock().unwrap().notice, "只在网页显示");
+    }
+    Ok(())
+}
+
 #[test]
 fn keyword_and_doubao_loopback() -> R<()> {
     use voice_core::doubao::test_support::{response, server};
@@ -30,7 +248,7 @@ fn keyword_and_doubao_loopback() -> R<()> {
     });
     let mut s = Stream::connect(&json!({"asr_key":"test-only"}), target);
     s.push(vec![1; 3200]);
-    assert_eq!(s.finish(vec![2; 3200])?, "热猫");
+    assert_eq!(s.finish(vec![2; 3200], || true)?, "热猫");
     assert_eq!(online.join().unwrap(), 12800);
     Ok(())
 }

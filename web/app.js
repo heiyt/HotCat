@@ -31,6 +31,7 @@ for(const [id,title] of Object.entries({chat:'聊天',voice:'语音',memory:'记
   last='';
   if(entering)enterVoice();else sync();
  });
+ if(id==='chat')$('pendingApproval').onclick=()=>b.click();
  $('nav').append(b);b.classList.toggle('on',page===id);
 }
 function note(s){message=s;until=Date.now()+4000;$('banner').hidden=false;$('banner').textContent=s}
@@ -101,11 +102,51 @@ async function enterVoice(){
  finally{openingVoice=false;await sync()}
 }
 const voiceLabels={connecting:'连接中',listening:'聆听中',recognizing:'正在识别',thinking:'思考中',speaking:'说话中'};
+const toolLabels={
+ volume:'调节音量',mute:'静音',unmute:'取消静音',brightness:'调节亮度',telemetry:'控制板读数',system_info:'系统状态',
+ save_file:'新建文件',save_last_reply:'保存上一条回复',read_file:'读取文件',list_files:'列出文件',update_file:'更新文件',trash_file:'移入回收区',rename_file:'重命名文件',
+ request_script:'提交脚本',script_run:'执行脚本',script_reject:'拒绝脚本',script_status:'查询脚本状态',host_command:'主机命令',terminal_query:'终端查询',
+ search:'搜索',read_page:'读取网页',remember:'保存记忆',correct_memory:'修正记忆',goodbye:'结束对话',
+ background:'创建后台任务',condition:'设置触发条件',device_schedule:'定时控制设备',remind:'设置提醒',schedule:'创建定时任务',
+ jobs:'查询任务',job_history:'查看执行记录',pause_job:'暂停任务',resume_job:'恢复任务',cancel:'取消任务'
+};
+function renderActivity(events){
+ const el=$('activity');
+ if(!events.length){el.textContent='还没有调用记录。';return}
+ // Show the newest turn first and its calls in chronological order.
+ // Receipts without a saved user message stay separate.
+ const groups=new Map();
+ for(const event of events){
+  const key=event.userMsg??event;
+  if(!groups.has(key))groups.set(key,[]);
+  groups.get(key).push(event);
+ }
+ el.replaceChildren(...Array.from(groups.values(),group=>{
+  group.reverse();
+  const first=group[0];
+  const heading=[new Date(first.at*1000).toLocaleDateString(),first.who];
+  if(first.background)heading.push('后台任务');
+  else if(first.userMsg)heading.push('对话',group.length+' 次调用');
+  const box=elem('div','','box');
+  box.append(elem('small',heading.join(' · ')));
+  for(const e of group){
+   const line=elem('p',new Date(e.at*1000).toLocaleTimeString()+' · '+(toolLabels[e.tool]||e.tool)+' · ');
+   const reason=e.reason?'（'+e.reason+'）':'';
+   line.append(elem(e.status==='失败'?'strong':'span',e.status+reason));
+   box.append(line);
+  }
+  return box;
+ }));
+}
 function display(){
  const {live:l,settings:c}=data;
  $('name').textContent=c.name;$('status').textContent=!c.voice?'文字模式':l.ready?l.active?'对话中':'等待唤醒':'音频未就绪';
  const error=Date.now()<until?message:l.error||l.audio_error||l.notice;
  $('banner').textContent=error;$('banner').hidden=!error;
+ const pending=$('pendingApproval');
+ const waiting=data.hostRequest?'主机命令':data.review&&!data.review.running?'工作区脚本':'';
+ pending.hidden=page==='chat'||!waiting;
+ if(!pending.hidden)pending.textContent=waiting+'待确认 · 去聊天页查看 →';
  $('talk').textContent=!c.voice&&!openingVoice?'重新开启':l.active?'挂断':'直接对话';
  $('talk').disabled=openingVoice||(c.voice&&!l.ready);
  const inCall=c.voice&&l.ready&&l.active;
@@ -118,22 +159,27 @@ function display(){
  $('send').textContent=l.busy?'停止':'发送 ↑';
  $('finger').textContent=l.enrolling?'正在录音，请连续说话 4 秒':c.print?'已在本机保存声纹特征。短句可能无法判断身份。':'暂未录入。开放模式下语音按访客权限处理。';
  if(data.seedVoices)seedVoices=data.seedVoices;
- if(!prefs||(!prefs.dirty&&JSON.stringify(prefs.initial)!==JSON.stringify(c)))makePrefs(c);
+ if(!prefs||(!prefs.dirty&&JSON.stringify(prefs.raw)!==JSON.stringify(c)))makePrefs(c);
  if(page==='devices'){
  const t=l.telemetry;const fresh=t&&Date.now()/1000-t.at<6;
  $('hardware').textContent='控制板 · '+l.board+'　麦克风 · '+(l.ready?'就绪':'未连接')+'　整机 · '+(fresh?(t.amps??'—')+' A / '+(t.watts??'—')+' W':'暂无读数');
  }
  if(!data.chats)return;
- const sig=JSON.stringify([page,data.active,data.chats,data.messages,data.memories,data.jobs,c.files,l.draft,l.busy]);
+ if(page==='devices'&&$('activity').dataset.rev!==data.revision){
+  renderActivity(data.recentTools||[]);
+  $('activity').dataset.rev=data.revision;
+ }
+ const sig=JSON.stringify([page,data.active,data.chats,data.messages,data.memories,data.jobs,data.hostRequest,data.review,c.files,l.draft,l.busy]);
  if(last===sig)return;last=sig;
  if(page==='chat'){
  renderHistory(data.chats,data.active);
  const m=$('messages');const near=m.scrollHeight-m.scrollTop-m.clientHeight<120;const change=m.dataset.chat!=data.active;m.dataset.chat=data.active;
- m.replaceChildren();
+ watchImage.disconnect();m.replaceChildren();
  if(!data.messages.length&&!l.busy){let empty=elem('div','','empty');empty.append(document.querySelector('.brand svg').cloneNode(true),elem('h1','想聊点什么？'),elem('p','输入文字，或切换到语音唤醒我。'));m.append(empty)}
  for(const line of data.messages)m.append(bubble(line));
  if(l.busy)m.append(bubble({role:'assistant',content:l.draft||'正在思考…'}));
- if(near||change)m.scrollTop=m.scrollHeight;
+ showApprovals(m);
+ if(near||change||waiting)m.scrollTop=m.scrollHeight;
  }
  if(page==='memory'){
  $('memories').replaceChildren();
@@ -150,10 +196,13 @@ async function sync(){
  polling=true;
  try{
  const full=page!=='voice'||!data;
- const s=await request(full?'state':'status');
+ const since=(!full||data?.chats)?data?.revision:undefined;
+ const s=await request(full?'state':'status',{since});
  if(!full&&page!=='voice'){refresh=true;return}
  if(!phone)sessionStorage.setItem('cat',key);
- data=s;display();
+ data=s.unchanged?{...data,...s}:s;
+ if(!full)delete data.chats;
+ display();
  }catch(e){if(locked){$('status').textContent='等待配对';return}note(e.message);$('status').textContent='连接中断'}finally{polling=false;if(refresh){refresh=false;void sync()}}
 }
 $('compose').onsubmit=async e=>{e.preventDefault();if(!data)return;if(data.live.busy){act('stop');return}
@@ -226,7 +275,7 @@ function editTitle(chat){
  editor.showModal();input.select();
 }
 $('talk').onclick=()=>data?.settings.voice?act(data.live.active?'hang':'call'):enterVoice();
-function edit(id,old){let text=prompt('保存什么？',old);if(text)act('remember',{id,text})}
+function edit(id,old){let text=prompt('保存什么？',old);if(text)act('remember',{id,text,previous:old})}
 $('add').onclick=()=>edit(0,'');
 initTasks();
 initFiles();

@@ -11,7 +11,7 @@ pub(super) fn catalog(can_create: bool, control: bool) -> Vec<V> {
         description.push_str("用户要求生成文件或本地保存成果时，output_name 填文件名（如调研报告.md），系统将自动保存最终正文，不要再安排保存。其他情况填空字符串。");
     }
     let actions = if control {
-        "status 查询状态、volume 音量 0 到 80、mute 静音、unmute 取消静音、brightness 亮度 10 到 100"
+        "status 查询状态、volume 音量 0 到 80（最低非零用 1）、mute 静音、unmute 取消静音、brightness 亮度 10 到 100"
     } else {
         "status 查询状态。未开启设备控制权限"
     };
@@ -51,7 +51,7 @@ pub(super) fn execute(a: &App, voice: bool, name: &str, x: &V, start: i64, chat:
             list.sort_by_key(|j| {
                 !matches!(
                     field(j, "status"),
-                    "等待中" | "执行中" | "应用中" | "已暂停" | "待核实"
+                    "等待中" | "执行中" | "取消中" | "应用中" | "已暂停" | "待核实"
                 )
             });
             list.truncate(25);

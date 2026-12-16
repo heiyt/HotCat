@@ -61,6 +61,8 @@ struct App {
     files: PathBuf,
     file_lock: Mutex<()>,
     review: Mutex<Option<terminal::Review>>,
+    host: Mutex<Option<terminal::host::Pending>>,
+    runner: Mutex<()>,
     guest: Mutex<dialog::GuestSession>,
     chat_epoch: AtomicU64,
     rev: AtomicU64,
@@ -68,21 +70,18 @@ struct App {
     inflight: AtomicUsize,
     stop_service: AtomicBool,
     audio: SyncSender<voice::Control>,
-    tts: SyncSender<voice::Speech>,
+    tts: voice::SpeechQueue,
     unsaid: AtomicUsize,
 }
 impl App {
-    fn new(
-        store: db::Store,
-        files: PathBuf,
-        audio: SyncSender<voice::Control>,
-        tts: SyncSender<voice::Speech>,
-    ) -> Self {
+    fn new(store: db::Store, files: PathBuf, audio: SyncSender<voice::Control>) -> Self {
         App {
             store: Mutex::new(store),
             files,
             file_lock: Default::default(),
             review: Default::default(),
+            runner: Default::default(),
+            host: Default::default(),
             guest: Default::default(),
             chat_epoch: Default::default(),
             live: Default::default(),
@@ -92,7 +91,7 @@ impl App {
             inflight: Default::default(),
             stop_service: Default::default(),
             audio,
-            tts,
+            tts: Default::default(),
             unsaid: Default::default(),
         }
     }
@@ -100,7 +99,8 @@ impl App {
         self.store.lock().unwrap()
     }
     fn stop(&self) -> u64 {
-        let rev = self.rev.fetch_add(1, SeqCst) + 1;
+        self.host.lock().unwrap().take();
+        let rev = self.tts.cancel(self);
         let mut l = self.live.lock().unwrap();
         l.turn = rev;
         l.text_reply = None;
@@ -115,34 +115,6 @@ impl App {
         self.stop();
         self.guest.lock().unwrap().clear();
     }
-    fn say(&self, rev: u64, text: &str, mood: &str, strength: u8) -> R<()> {
-        let spoken = text.replace("**", "");
-        for part in spoken.trim().chars().collect::<Vec<_>>().chunks(120) {
-            self.queue(voice::Speech {
-                rev,
-                text: part.iter().collect(),
-                mood: mood.into(),
-                strength,
-            })?;
-        }
-        Ok(())
-    }
-    fn finish(&self, rev: u64) -> R<()> {
-        self.queue(voice::Speech {
-            rev,
-            text: String::new(),
-            mood: String::new(),
-            strength: 0,
-        })
-    }
-    fn queue(&self, s: voice::Speech) -> R<()> {
-        self.unsaid.fetch_add(1, SeqCst);
-        if self.tts.try_send(s).is_err() {
-            self.unsaid.fetch_sub(1, SeqCst);
-            return Err("朗读队列已满".into());
-        }
-        Ok(())
-    }
     fn notice(&self, s: &str) {
         let mut l = self.live.lock().unwrap();
         l.notice = if s.chars().count() > 80 {
@@ -150,17 +122,12 @@ impl App {
         } else {
             s.into()
         };
-        let rev = self.rev.load(SeqCst);
-        let speak = l.ready && !l.active && !l.busy && !l.speaking;
         drop(l);
-        if speak
-            && self.db().setting().is_ok_and(|c| {
-                c["engine"] != "seeduplex"
-                    && c["notify"] == true
-                    && !field(&c, "tts_key").is_empty()
-            })
-        {
-            let _ = self.say(rev, s, "curious", 35);
+        let cfg = self.db().setting();
+        if cfg.as_ref().is_ok_and(voice::notifications_enabled) {
+            if let Err(e) = self.tts.defer(s) {
+                self.error(e);
+            }
         }
     }
     fn error(&self, e: impl ToString) {
@@ -219,11 +186,10 @@ fn main() -> R<()> {
         return Err("本机访问令牌无效".into());
     }
     let (audio, control) = mpsc::sync_channel(16);
-    let (tts, speech) = mpsc::sync_channel(48);
-    let a = Arc::new(App::new(store, files, audio, tts));
+    let a = Arc::new(App::new(store, files, audio));
     let quit = a.clone();
     ctrlc::set_handler(move || quit.stop_service.store(true, SeqCst))?;
-    voice::spawn(a.clone(), control, speech);
+    voice::spawn(a.clone(), control);
     let board = board::spawn(a.clone());
     scheduler::spawn(a.clone());
     println!(

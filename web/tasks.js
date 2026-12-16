@@ -1,7 +1,7 @@
 'use strict';
 const jobFilters={
  '全部':()=>true,
- '进行中':j=>['执行中','应用中'].includes(j.status)||(j.kind==='后台任务'&&j.status==='等待中'),
+ '进行中':j=>['执行中','应用中','取消中'].includes(j.status)||(j.kind==='后台任务'&&j.status==='等待中'),
  '计划':j=>j.kind!=='后台任务'&&['等待中','已暂停'].includes(j.status),
  '已结束':j=>['完成','已到时','失败','已取消','待核实'].includes(j.status)
 };
@@ -89,17 +89,17 @@ function renderJobs(jobs){
   const actions=elem('div','','row jobActions');
   const payload={id:j.id,rev:j.rev};
   actions.append(btn('详情',()=>showLog(j)));
-  if(plan||(!running&&j.status!=='取消中'))actions.append(btn(plan?'编辑':'改名',()=>openJob(j)));
+  if(!running)actions.append(btn(plan?'编辑':'改名',()=>openJob(j)));
   if(plan||(j.status==='待核实'&&(j.period>0||isCondition(j)))){
    const resume=j.status!=='等待中';
    actions.append(btn(resume?'恢复':'暂停',()=>act(resume?'resume_job':'pause_job',payload)));
   }
-  if(plan||(running&&j.status!=='应用中')||j.status==='待核实'){
+  if(plan||(running&&!['应用中','取消中'].includes(j.status))||j.status==='待核实'){
    actions.append(btn(running?'停止':'取消',()=>{
     if(confirm('停止「'+title.slice(0,50)+'」的后续步骤及重复触发？已完成的操作会保留。'))act('cancel',payload);
    }));
   }
-  if(!running&&j.status!=='取消中'){
+  if(!running){
    const remove=btn('删除',()=>{
     if(confirm('删除「'+title.slice(0,50)+'」及其执行记录？将停止后续触发，已产生的聊天和文件会保留。'))act('delete_job',payload);
    });

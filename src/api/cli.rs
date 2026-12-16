@@ -82,8 +82,14 @@ impl Client {
         }
         println!("──────── 源码结束 ──────────");
         println!(
-            "离线运行一次，不能访问工作区。内存 128 MiB，CPU 2 秒，最长 5 秒。输出只在本终端显示。"
+            "离线隔离运行一次，{}。地址空间 384 MiB，CPU 9 秒，运行超时 10 秒。",
+            if p["workspace_input"] == true {
+                "可读取工作区普通文件快照"
+            } else {
+                "不带入其他工作区文件"
+            }
         );
+        println!("标准输出和错误仅在本终端显示。生成的附件会另存到工作区并发送至当前聊天。");
         print!("输入 RUN 确认，其他输入拒绝 > ");
         io::stdout().flush()?;
         let mut reply = String::new();
@@ -93,28 +99,24 @@ impl Client {
             println!("已拒绝");
             return Ok(());
         }
-        let claim =
-            self.call(json!({"op":"script_claim","ticket":p["ticket"],"digest":p["digest"]}))?;
-        if claim["ok"] != true {
-            return Err("审批未通过，未运行".into());
-        }
-        let run = terminal::sandbox::run(source.into());
-        let success = run.as_ref().is_ok_and(|r| r.ok);
-        if self
-            .call(json!({"op":"script_done","ticket":p["ticket"],"success":success}))
-            .is_err()
-        {
-            eprintln!("无法回传完成状态，请以本终端结果为准");
-        }
-        let result = run?;
-        if !result.stdout.is_empty() {
-            println!("{}", printable(&result.stdout));
-        }
-        if !result.stderr.is_empty() {
-            eprintln!("{}", printable(&result.stderr));
-        }
-        if !result.ok {
-            return Err("运行失败，未在隔离环境外重试".into());
+        self.call(json!({"op":"script_run_cli","digest":p["digest"],"ticket":p["ticket"]}))?;
+        let start = Instant::now();
+        loop {
+            let result = self.call(json!({"op":"script_result","ticket":p["ticket"]}))?;
+            if !result.is_null() {
+                for k in ["stdout", "stderr"] {
+                    println!("{}", printable(field(&result, k)))
+                }
+                if result["ok"] != true {
+                    return Err("隔离运行失败".into());
+                }
+                break;
+            }
+            // A claimed review may first wait for another sandbox to finish.
+            if start.elapsed() > Duration::from_secs(30) {
+                return Err("等待结果超时".into());
+            }
+            thread::sleep(Duration::from_millis(80));
         }
         println!("运行完成");
         Ok(())

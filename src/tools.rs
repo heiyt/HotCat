@@ -13,11 +13,8 @@ pub(crate) fn tool(n: &str, d: &str, keys: &[(&str, &str)]) -> V {
     }
     json!({"type":"function","function":{"name":n,"description":d,"parameters":{"type":"object","properties":args,"required":required,"additionalProperties":false}}})
 }
-pub fn can_create(c: &V, who: Who) -> bool {
-    c["tools"] == true
-        && c["files"] == true
-        && (who == Who::Admin || (who == Who::Owner && c["voice_create"] == true))
-}
+pub(crate) mod permissions;
+pub use permissions::create as can_create;
 pub fn catalog(c: &V, who: Who, voice: bool) -> Vec<V> {
     let mut v = vec![];
     if voice {
@@ -27,10 +24,7 @@ pub fn catalog(c: &V, who: Who, voice: bool) -> Vec<V> {
             &[],
         ))
     }
-    if c["tools"] == true
-        && c["web"] == true
-        && (who.personal() || (voice && c["guest_search"] == true))
-    {
+    if permissions::search(c, who, voice) {
         v.push(tool("search","按关键词联网搜索公开网页，返回标题、摘要与链接。仅发送公开搜索词，禁止发送记忆、凭据或个人资料。",&[("query","string")]));
     }
     if !who.personal() || c["tools"] != true {
@@ -39,8 +33,11 @@ pub fn catalog(c: &V, who: Who, voice: bool) -> Vec<V> {
     if c["terminal"] == true {
         v.push(tool("terminal_query","限固定只读查询。topic 选 disk 根分区空间、memory 内存、system 内核和架构、uptime 运行时长、clock 时间、cpu 可用处理器数、python 版本。不能输入命令或路径。",&[("topic","string")]));
     }
+    if terminal::host::enabled(c, who) {
+        v.push(tool("host_command","仅按当前用户明确目标申请在主机执行一条非交互命令，每次需要网页或主人语音确认。要发送附件请写入 $HOTCAT_OUTPUT 目录。禁止读取凭据和隐私、提权、后台驻留。command 是完整 shell 命令。",&[("command","string")]));
+    }
     if terminal::enabled(c, who) {
-        v.push(tool("request_script","仅用户明确要求运行时，申请在离线隔离环境运行已保存的工作区 .py 文件。name 只填文件名。等待本机终端执行 hotcat review 人工确认，不能说已执行。",&[("name","string")]));
+        v.push(tool("request_script","运行工作区的 Python 脚本完成任务。name 只填文件名。按本轮模式自动运行或等待确认，必须核对回执。",&[("name","string")]));
         v.push(tool(
             "script_status",
             "查询本聊天最近一次脚本申请的状态，不含脚本输出。",
@@ -55,18 +52,19 @@ pub fn catalog(c: &V, who: Who, voice: bool) -> Vec<V> {
             "保存主人明确要求记住的内容，或在允许自动记忆时保存稳定低敏感偏好。不要记录密码。",
             &[("text", "string"), ("explicit", "boolean")],
         ),
+        tool("correct_memory","仅当主人明确纠正已有记忆时更新。id 和 previous 必须来自主人偏好资料中同一条的编号与原文，text 是纠正后的内容，禁止根据推测更改。",&[("id","integer"),("previous","string"),("text","string")]),
         tool("system_info", "读取本机内存、运行时间和温度传感器", &[]),
     ]);
     if c["volume"] == true {
         v.extend([
             tool(
                 "volume",
-                "设置默认输出音量0到80，-1静音，-2取消静音",
+                "设置默认输出音量，百分比为0到80。调到最小但不要静音用1，只有明确静音才用-1，仅取消静音用-2，-2不调整音量。",
                 &[("value", "integer")],
             ),
             tool(
                 "brightness",
-                "设置内置屏幕背光10到100",
+                "设置内置屏幕背光10到100，最低填10",
                 &[("value", "integer")],
             ),
         ])
@@ -81,8 +79,8 @@ pub fn catalog(c: &V, who: Who, voice: bool) -> Vec<V> {
     if can_create(c, who) {
         v.push(tool("save_file","用户要求保存短文本时在热猫工作区新建，name 只写文件名。保存上一条回答原文优先用 save_last_reply。需要多步整理成文档请优先用 background 的 output_name。不能执行或覆盖。",&[("name","string"),("content","string")]));
     }
-    if who == Who::Admin && c["files"] == true {
-        if c["edit"] == true {
+    if permissions::workspace_input(c, who) {
+        if permissions::permitted(c, who, voice, "update_file") {
             v.extend([
                 tool(
                     "update_file",
@@ -189,6 +187,18 @@ fn challenge_is_not_an_article() {
     );
 }
 
+// Decode legacy volume sentinels only for structured, authorized calls.
+pub(crate) fn device_action(name: &str, args: &V) -> R<system::Action> {
+    use system::Action;
+    let value = args["value"].as_i64().ok_or("设备调节需要整数")?;
+    Ok(match (name, value) {
+        ("brightness", value) => Action::Brightness { value },
+        ("volume", -1) => Action::Mute,
+        ("volume", -2) => Action::Unmute,
+        ("volume", value) => Action::Volume { value },
+        _ => return Err("未知设备操作".into()),
+    })
+}
 pub fn execute(
     a: &Arc<App>,
     who: Who,
@@ -199,16 +209,20 @@ pub fn execute(
     chat: i64,
 ) -> R<String> {
     let c = a.db().setting()?;
-    if !catalog(&c, who, voice)
-        .iter()
-        .any(|t| t["function"]["name"] == n)
-    {
+    if !permissions::permitted(&c, who, voice, n) {
         return Err("功能未开放或权限不足".into());
     }
     let text = field(x, "text");
-    let val = || x["value"].as_i64().ok_or("缺少数值");
     match n {
         "goodbye" => Ok("播完道别后挂断".into()),
+        "correct_memory" => {
+            a.db().correct_memory(
+                x["id"].as_i64().ok_or("缺少记忆编号")?,
+                Some(field(x, "previous")),
+                text,
+            )?;
+            Ok("已更正记忆".into())
+        }
         "remember" => {
             if c["auto_memory"] != true && x["explicit"] != true {
                 return Err("已关闭自动记忆".into());
@@ -231,23 +245,22 @@ pub fn execute(
             )
         }
         "terminal_query" => terminal::query(field(x, "topic")),
-        "request_script" => terminal::request(a, chat, who, field(x, "name")),
         "script_status" => Ok(terminal::status(a, chat, who)),
         "system_info" => Ok(info().to_string()),
-        "volume" => match val()? {
-            -1 => system::Action::Mute,
-            -2 => system::Action::Unmute,
-            value => system::Action::Volume { value },
-        }
-        .run(&c),
-        "brightness" => system::Action::Brightness { value: val()? }.run(&c),
+        "volume" | "brightness" => device_action(n, x)?.run(&c),
         "read_page" => page(field(x, "url")),
         "search" => search::run(field(&c, "search_url"), field(x, "query")),
-        "list_files" => Ok(workspace::list(&a.files)?.join("\n")),
-        "read_file" => Ok(workspace::read(&a.files, field(x, "name"))?
-            .chars()
-            .take(6000)
-            .collect()),
+        "list_files" | "read_file" => {
+            let _lock = a.file_lock.lock().unwrap();
+            if n == "list_files" {
+                Ok(workspace::list(&a.files)?.join("\n"))
+            } else {
+                Ok(workspace::read(&a.files, field(x, "name"))?
+                    .chars()
+                    .take(6000)
+                    .collect())
+            }
+        }
         "save_file" | "trash_file" | "update_file" | "rename_file" => {
             let _lock = a.file_lock.lock().unwrap();
             workspace::change(&a.files, n, x)
@@ -287,6 +300,61 @@ mod tests {
         cfg["voice_create"] = json!(false);
         assert!(file_tools(&cfg, Who::Owner).is_empty());
         assert!(file_tools(&cfg, Who::Admin).contains(&"update_file".into()));
+    }
+    #[test]
+    fn catalog_cannot_bypass_runtime_policy() {
+        for bits in 0..512 {
+            let mut c = json!({});
+            for (i, key) in [
+                "tools",
+                "web",
+                "guest_search",
+                "files",
+                "voice_read",
+                "voice_create",
+                "scripts",
+                "host_review",
+                "edit",
+            ]
+            .iter()
+            .enumerate()
+            {
+                c[*key] = json!(bits & (1 << i) != 0);
+            }
+            c["volume"] = json!(bits & 2 != 0);
+            c["terminal"] = json!(bits & 4 != 0);
+            for who in [Who::Admin, Who::Owner, Who::Guest, Who::Unknown] {
+                let voice = who != Who::Admin;
+                let catalog = catalog(&c, who, voice);
+                for item in &catalog {
+                    let name = field(&item["function"], "name");
+                    assert!(
+                        permissions::permitted(&c, who, voice, name),
+                        "{name} {who:?}"
+                    );
+                }
+                assert!(!permissions::permitted(&c, who, voice, "unknown"));
+                for name in [
+                    "volume",
+                    "brightness",
+                    "read_file",
+                    "host_command",
+                    "request_script",
+                    "terminal_query",
+                    "search",
+                    "save_file",
+                    "update_file",
+                    "read_page",
+                ] {
+                    let listed = catalog.iter().any(|f| f["function"]["name"] == name);
+                    assert_eq!(
+                        permissions::permitted(&c, who, voice, name),
+                        listed,
+                        "{name} {who:?}"
+                    );
+                }
+            }
+        }
     }
     #[test]
     fn unsafe_targets() {

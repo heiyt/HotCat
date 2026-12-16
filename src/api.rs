@@ -25,8 +25,31 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
     match op {
         "state" | "status" => {
             let d = a.db();
+            // Clients without a revision always receive the original full response.
+            static INSTANCE: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+            let instance = INSTANCE.get_or_init(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            });
+            let rev = format!(
+                "{instance}-{}-{}",
+                d.0.total_changes(),
+                a.guest.lock().unwrap().revision
+            );
+            let mut v = json!({"live":*a.live.lock().unwrap(),"revision":rev,"version":env!("CARGO_PKG_VERSION")});
+            if op == "state" {
+                v["hostRequest"] = terminal::host::summary(a);
+                v["review"] = terminal::summary(a);
+            }
+            if x["since"] == rev {
+                v["unchanged"] = json!(true);
+                return Ok(v);
+            }
             let active = d.active()?;
-            let mut v = json!({"live":*a.live.lock().unwrap(),"active":active,"settings":db::public(d.setting()?),"version":env!("CARGO_PKG_VERSION")});
+            v["settings"] = db::public(d.setting()?);
+            v["active"] = json!(active);
             if op == "state" {
                 v["seedVoices"] = json!(voice::realtime::VOICES);
                 v["chats"] = V::Array(d.list(
@@ -36,9 +59,12 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
                 v["messages"] = V::Array(a.guest.lock().unwrap().merge(messages));
                 v["memories"] = V::Array(d.memories()?);
                 v["jobs"] = V::Array(d.jobs()?);
+                v["recentTools"] = V::Array(d.recent_tools(20)?);
             }
             return Ok(v);
         }
+        "host_decide" => return terminal::host::decide(a, &x),
+        "review_source" | "review_run" | "review_deny" => return terminal::web(a, &x),
         "file_catalog" | "file_preview" | "file_save_reply" => return files::request(a, op, &x),
         "versions" => {
             let _guard = a.file_lock.lock().unwrap();
@@ -90,7 +116,7 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
                 rusqlite::params![id, d.active()?],
                 |r| r.get(0),
             )?;
-            return Ok(json!({"done":true,"text":answer}));
+            return Ok(json!({"done":true,"text":dialog::history_text(&answer)}));
         }
         "stop" => {
             let _guard = a.dispatch.lock().unwrap();
@@ -134,13 +160,7 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             if id == 0 {
                 d.remember(txt)?
             } else {
-                if txt.is_empty() || txt.len() > 1000 || txt.contains("sk-") {
-                    return Err("无法保存记忆".into());
-                }
-                d.0.execute(
-                    "UPDATE memories SET txt=?,at=? WHERE id=?",
-                    rusqlite::params![txt, db::now(), id],
-                )?;
+                d.correct_memory(id, x["previous"].as_str(), txt)?;
             }
         }
         "forget" => {
@@ -332,11 +352,19 @@ pub fn serve(a: Arc<App>, server: tiny_http::Server, token: &str, addr: &str) ->
                         }
                         if matches!(
                             field(&v, "op"),
-                            "script_preview" | "script_claim" | "script_reject" | "script_done"
+                            "script_preview"
+                                | "script_claim"
+                                | "script_reject"
+                                | "script_done"
+                                | "script_run_cli"
+                                | "script_result"
                         ) {
                             if !local_cli {
                                 status = 403;
                                 return Err("请通过本机终端或 SSH 确认脚本".into());
+                            }
+                            if v["op"] == "script_run_cli" {
+                                return terminal::web(&a, &v);
                             }
                             return terminal::local(&a, &v);
                         }
@@ -352,7 +380,7 @@ pub fn serve(a: Arc<App>, server: tiny_http::Server, token: &str, addr: &str) ->
                 (403, "denied".to_string(), "text/plain")
             };
         let mut r = Response::from_string(body).with_status_code(code);
-        for (k,v) in [("Content-Type",mime),("Cache-Control","no-store"),("X-Frame-Options","DENY"),("Content-Security-Policy","default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")]{
+        for (k,v) in [("Content-Type",mime),("Cache-Control","no-store"),("X-Frame-Options","DENY"),("Content-Security-Policy","default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")]{
 r.add_header(Header::from_bytes(k,v).unwrap());}
         if let Some(value) = cookie {
             r.add_header(Header::from_bytes("Set-Cookie", value).unwrap());

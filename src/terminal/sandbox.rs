@@ -11,6 +11,7 @@ pub struct ResultText {
     pub ok: bool,
     pub stdout: String,
     pub stderr: String,
+    pub files: outputs::Files,
 }
 
 fn isolated() -> R<Command> {
@@ -72,15 +73,44 @@ fn isolated() -> R<Command> {
             "/lib",
         ]);
     }
+    let libs = std::env::current_exe()?.with_file_name("plot-libs");
+    if libs.is_dir() {
+        cmd.arg("--ro-bind").arg(libs).arg("/plot");
+    }
+    if std::path::Path::new("/usr/share/fonts").is_dir() {
+        cmd.args(["--ro-bind", "/usr/share/fonts", "/usr/share/fonts"]);
+    }
     cmd.args([
+        "--size",
+        "33554432",
+        "--tmpfs",
+        "/out",
+        "--setenv",
+        "HOME",
+        "/out",
+        "--setenv",
+        "TMPDIR",
+        "/out",
+        "--setenv",
+        "MPLCONFIGDIR",
+        "/out/.mpl",
+        "--setenv",
+        "MPLBACKEND",
+        "Agg",
+        "--setenv",
+        "OPENBLAS_NUM_THREADS",
+        "1",
+        "--setenv",
+        "OMP_NUM_THREADS",
+        "1",
         "--chdir",
-        "/",
+        "/out",
         "--remount-ro",
         "/",
         "/usr/bin/prlimit",
-        "--cpu=2:2",
-        "--as=134217728:134217728",
-        "--fsize=0:0",
+        "--cpu=9:9",
+        "--as=402653184:402653184",
+        "--fsize=2097152:2097152",
         "--nofile=32:32",
         "--core=0:0",
         "--nproc=0:0",
@@ -90,7 +120,7 @@ fn isolated() -> R<Command> {
         "-S",
         "-B",
         "-c",
-        "import sys; exec(compile(sys.stdin.buffer.read().decode('utf-8'), '<reviewed>', 'exec'))",
+        include_str!("runner.py"),
     ]);
     Ok(cmd)
 }
@@ -109,7 +139,28 @@ fn drain(pipe: impl Read + Send + 'static) -> thread::JoinHandle<std::io::Result
     })
 }
 
-pub fn run(source: String) -> R<ResultText> {
+pub fn run(a: &App, source: String, inputs: bool) -> R<ResultText> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    // Copy visible regular files only. No host path is writable or mounted.
+    let mut data = Vec::new();
+    if inputs {
+        let _lock = a.file_lock.lock().unwrap();
+        let mut total = 0;
+        let entries = workspace::catalog(&a.files)?;
+        if entries.len() > 200 {
+            return Err("工作区输入超过 200 个文件，请先整理文件".into());
+        }
+        for entry in entries {
+            let name = field(&entry, "name");
+            let bytes = workspace::attachment(&a.files, name)?;
+            total += bytes.len();
+            if total > 16 * 1024 * 1024 {
+                return Err("工作区输入超过16 MiB，请先整理文件".into());
+            }
+            data.push((name.to_owned(), STANDARD.encode(bytes)));
+        }
+    }
+    let payload = serde_json::to_vec(&(source, data))?;
     let mut child = isolated()?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -117,14 +168,21 @@ pub fn run(source: String) -> R<ResultText> {
         .spawn()
         .map_err(|_| "无法启动隔离环境，未在主机直接运行脚本")?;
     let mut input = child.stdin.take().unwrap();
-    let write = thread::spawn(move || input.write_all(source.as_bytes()));
-    let stdout = drain(child.stdout.take().unwrap());
+    let write = thread::spawn(move || input.write_all(&payload));
+    let output = child.stdout.take().unwrap();
+    let stdout = thread::spawn(move || {
+        let mut buf = Vec::new();
+        output
+            .take(6 * 1024 * 1024 + 1)
+            .read_to_end(&mut buf)
+            .map(|_| buf)
+    });
     let stderr = drain(child.stderr.take().unwrap());
     let start = Instant::now();
     let exit = loop {
         match child.try_wait() {
             Ok(Some(exit)) => break exit,
-            Ok(None) if start.elapsed() < Duration::from_secs(5) => {
+            Ok(None) if start.elapsed() < Duration::from_secs(10) => {
                 thread::sleep(Duration::from_millis(20))
             }
             result => {
@@ -139,9 +197,27 @@ pub fn run(source: String) -> R<ResultText> {
     if exit.success() {
         sent?;
     }
+    let raw = stdout.join().map_err(|_| "读取脚本输出失败")??;
+    let marker = b"\0HOTCAT\0";
+    let mut stdout = raw.as_slice();
+    let mut files = vec![];
+    if exit.success() {
+        let pos = raw
+            .windows(marker.len())
+            .rposition(|s| s == marker)
+            .ok_or("脚本未正常返回，未导出文件")?;
+        files = outputs::decode(&raw[pos + marker.len()..])?;
+        stdout = &raw[..pos];
+    }
+    let mut error_text = stderr.join().map_err(|_| "读取脚本错误失败")??;
+    if !exit.success() && error_text.is_empty() {
+        error_text = format!("隔离进程异常退出（{exit}），请检查资源限制")
+    }
     Ok(ResultText {
+        files,
         ok: exit.success(),
-        stdout: stdout.join().map_err(|_| "读取脚本输出失败")??,
-        stderr: stderr.join().map_err(|_| "读取脚本错误失败")??,
+        stdout: String::from_utf8_lossy(&stdout[..stdout.len().min(MAX_OUTPUT as usize)])
+            .into_owned(),
+        stderr: error_text,
     })
 }

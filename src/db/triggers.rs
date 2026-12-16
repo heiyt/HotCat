@@ -106,6 +106,35 @@ mod tests {
     use super::*;
     use crate::conditions::{Comparison, Metric};
     #[test]
+    fn restart_does_not_replay_queued_or_in_flight_thresholds() -> R<()> {
+        for claimed in [false, true] {
+            let d = Store::open(":memory:".as_ref())?;
+            let plan = Plan {
+                kind: "条件触发".into(),
+                text: "检查系统".into(),
+                threshold: 70,
+                device: Some(system::Action::Status),
+                ..Plan::default()
+            };
+            let id = d.create_plan(&plan, 0, "web")?;
+            d.temperatures(Some(80.))?;
+            if claimed {
+                assert_eq!(d.claim(now())?.unwrap().id, id);
+            }
+            jobs::initialize(&d.0)?;
+            if claimed {
+                d.switch_plan(id, None, true)?;
+            }
+            d.temperatures(Some(80.))?;
+            assert!(d.claim(now())?.is_none());
+            d.temperatures(Some(60.))?;
+            d.temperatures(Some(80.))?;
+            assert_eq!(d.claim(now())?.unwrap().id, id);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn one_execution_per_edge_and_revocation() -> R<()> {
         let d = Store::open(":memory:".as_ref())?;
         let plan = Plan {
