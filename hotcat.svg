@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 286" aria-label="热猫虚拟形象">
+<circle fill="#ffead8" cx="150" cy="145" r="126"/><ellipse cx="150" cy="257" rx="94" ry="10" fill="#e8c2a4"/>
+<g class="bob">
+<path fill="#e98044" d="M85 246Q73 136 150 140T215 246Z"/>
+<ellipse fill="#ffefd9" cx="150" cy="223" rx="43" ry="30"/>
+<path d="M92 195Q150 211 208 195" stroke="#3c837b" stroke-width="12"/><circle fill="#ffbf44" stroke="#fff2b9" stroke-width="3" cx="150" cy="210" r="11"/>
+<g id="head">
+<path fill="#f69a58" d="M43 128 50 39Q52 16 108 59Q150 48 192 59Q248 16 250 39L257 128C273 222 27 222 43 128Z"/>
+<path fill="#f68377" d="M62 86 64 48 95 68ZM238 86 236 48 205 68Z"/>
+<path d="M132 59l6 12m12-14v16m18-14-6 12" fill="none" stroke="#d77037" stroke-width="8" stroke-linecap="round"/>
+<path fill="#fff1db" d="M46 155Q54 126 101 134Q130 142 150 96Q170 142 199 134Q246 126 254 155C235 212 65 212 46 155"/>
+<g class="eyes" fill="#39282b"><ellipse cx="99" cy="118" rx="12" ry="16"/><ellipse cx="201" cy="118" rx="12" ry="16"/><circle fill="white" cx="95" cy="112" r="4"/><circle fill="white" cx="197" cy="112" r="4"/></g>
+<g fill="#f99e89"><ellipse cx="81" cy="142" rx="12" ry="6"/><ellipse cx="219" cy="142" rx="12" ry="6"/></g>
+<path d="M141 138Q150 133 159 138L150 147Z" fill="#462a30"/>
+<ellipse id="mouth" cx="150" cy="158" rx="11" ry="0" fill="#813936"/>
+<path d="M133 151q9 12 17-4q8 16 17 4M67 151l-32-6m32 13-29 6m195-13 32-6m-32 13 29 6" fill="none" stroke="#543735" stroke-width="3.5" stroke-linecap="round"/>
+</g></g><g fill="#f7b346"><path d="m256 43 4 12 11 4-11 4-4 12-4-12-11-4 11-4zM28 162l3 8 8 3-8 3-3 8-3-8-8-3 8-3Z"/></g>
+</svg>

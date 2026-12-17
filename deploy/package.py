@@ -11,7 +11,7 @@ out=root/'dist'
 out.mkdir(exist_ok=True)
 version=tomllib.loads((root/'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
 name=f"hotcat-{version}-linux-arm64"
-files=[binary,audio/'campplus.onnx',root/'README.md',root/'LICENSE',root/'deploy/hotcat.service',audio/'SOURCES.txt',*sorted(audio.glob('*LICENSE*'))]
+files=[binary,audio/'campplus.onnx',root/'README.md',root/'GUIDE.md',root/'hotcat.svg',root/'LICENSE',root/'deploy/hotcat.service',audio/'SOURCES.txt',*sorted(audio.glob('*LICENSE*'))]
 with tarfile.open(out/(name+'.tar.gz'),'w:gz',compresslevel=5) as t:
     hashes=[]
     for path in files:
