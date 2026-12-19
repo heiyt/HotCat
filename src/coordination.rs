@@ -16,6 +16,10 @@ pub struct Flow {
     #[serde(skip)]
     tone_blocked_until: u64,
     pub sequence: u64,
+    pub audio_faults: u64,
+    pub audio_recoveries: u64,
+    #[serde(skip)]
+    recovering: bool,
     pub mcp: Option<&'static str>,
     pub foreground: Option<Progress>,
     pub jobs: Vec<Progress>,
@@ -30,6 +34,7 @@ pub struct Progress {
     stage: &'static str,
     tool: Option<String>,
     round: usize,
+    plan: Option<(usize, usize)>,
     calls: usize,
     reused: usize,
     last_result: Option<&'static str>,
@@ -42,6 +47,7 @@ impl Progress {
             stage: "准备中",
             tool: None,
             round: 0,
+            plan: None,
             calls: 0,
             reused: 0,
             last_result: None,
@@ -55,6 +61,7 @@ pub enum Event<'a> {
     Discovery(u64, &'static str),
     Claimed(i64, i64),
     Model(Lane, usize),
+    PlanProgress(Lane, usize, usize),
     Tool(Lane, &'a str),
     Result(Lane, &'static str),
     Finish(Lane, &'static str),
@@ -124,6 +131,12 @@ impl Live {
                 }
                 f.jobs.push(Progress::new(lane, "后台"));
             }
+            PlanProgress(lane, done, total) => {
+                let Some(p) = f.progress(lane) else {
+                    return false;
+                };
+                p.plan = Some((done, total));
+            }
             Model(lane, round) => {
                 let Some(p) = f.progress(lane) else {
                     return false;
@@ -156,6 +169,9 @@ impl Live {
                     Lane::Turn(_) => {
                         f.foreground = None;
                         f.last_turn = Some(status);
+                        if status != "完成" {
+                            self.tone = Default::default();
+                        }
                     }
                     Lane::Job(..) => {
                         f.jobs.retain(|p| p.lane != lane);
@@ -167,8 +183,16 @@ impl Live {
                 if !frame.apply(self) {
                     return false;
                 }
+                if self.flow.recovering {
+                    self.flow.recovering = false;
+                    self.flow.audio_recoveries += 1;
+                }
             }
             AudioReset(error) => {
+                if !error.is_empty() && !f.recovering {
+                    f.audio_faults += 1;
+                    f.recovering = true;
+                }
                 behavior::reset_status(self);
                 self.audio_error = error;
             }
@@ -208,6 +232,28 @@ impl App {
         if changed {
             self.events.signal()
         }
+    }
+}
+
+#[test]
+fn repeated_audio_errors_count_once_until_a_good_frame() {
+    let mut l = Live::default();
+    let frame = || {
+        Event::Audio(behavior::Frame {
+            phase: None,
+            thinking: false,
+            playback: None,
+        })
+    };
+    for n in 1..=2 {
+        l.reduce(Event::AudioReset("无响应".into()));
+        l.reduce(Event::AudioReset("仍在等待".into()));
+        assert_eq!(l.flow.audio_faults, n);
+        assert_eq!(l.flow.audio_recoveries, n - 1);
+        assert!(l.reduce(frame()));
+        assert!(!l.reduce(frame()));
+        assert_eq!(l.flow.audio_recoveries, n);
+        assert!(l.audio_error.is_empty() && l.ready);
     }
 }
 

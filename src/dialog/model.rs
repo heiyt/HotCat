@@ -9,16 +9,18 @@ pub(super) enum Step {
 }
 pub(super) struct Conversation<'a> {
     cfg: &'a V,
+    route: providers::Route<'a>,
     prompt: String,
     msgs: Vec<V>,
     repaired: bool,
 }
 impl<'a> Conversation<'a> {
-    pub fn new(cfg: &'a V, prompt: String, history: Vec<V>) -> Self {
+    pub fn new(cfg: &'a V, prompt: String, history: Vec<V>, route: providers::Route<'a>) -> Self {
         let mut msgs = vec![json!({"role":"system"})];
         msgs.extend(history);
         Self {
             cfg,
+            route,
             prompt,
             msgs,
             repaired: false,
@@ -37,6 +39,7 @@ impl<'a> Conversation<'a> {
     ) -> R<Step> {
         let confirmed = actions.ledger.confirmed();
         let mut prompt = self.prompt.clone();
+        prompt.push_str(&actions.planner.sequence_message());
         if actions.sources.attempted() {
             prompt.push(' ');
             prompt.push_str(actions.sources.guidance());
@@ -59,7 +62,8 @@ impl<'a> Conversation<'a> {
             let speak = allowed.iter().all(|n| *n == "goodbye") && !actions.ledger.changes();
             // Wait for the complete summary after a command. Its last chunk may
             // contain a new action. Never speak a partial, unverified result.
-            let draft = !actions.ledger.changes()
+            let draft = actions.planner.incomplete().is_none()
+                && !actions.ledger.changes()
                 && command.last().is_none()
                 && actions.planner.skipped().is_none()
                 && !actions.planner.read_only()
@@ -69,7 +73,7 @@ impl<'a> Conversation<'a> {
                 Err("本轮处理超时，请核对执行记录".into())
             } else {
                 t.app.model.stream(
-                    self.cfg,
+                    &mut self.route,
                     &self.msgs,
                     &tools,
                     |part| delivery.push(t, part, speak, draft, first),
@@ -111,12 +115,15 @@ impl<'a> Conversation<'a> {
             };
             if !r.tools.is_empty() {
                 t.clear_draft();
+                if actions.planner.progress().is_some() && r.tools.len() != 1 {
+                    return fallback(t, "计划每次只能执行一步，本轮已停止。".into());
+                }
                 if t.voice && first && repair == Repair::None && output::pure_chat(&r.text) {
                     return Err("本轮已进入纯对话，未执行后续工具".into());
                 }
                 if let Ok(calls) = prepare(&r.tools, &allowed, &tools) {
-                    self.msgs
-                        .push(json!({"role":"assistant","content":"","tool_calls":r.tools}));
+                    let message = json!({"role":"assistant","content":"","tool_calls":r.tools});
+                    self.msgs.push(message);
                     return Ok(Step::Calls(calls));
                 }
             }

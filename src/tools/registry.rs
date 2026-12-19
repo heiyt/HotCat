@@ -19,6 +19,7 @@ pub(crate) enum Effect {
 #[derive(Clone, Copy)]
 enum Access {
     Mcp,
+    Planning,
     Personal,
     Voice,
     Search,
@@ -67,6 +68,7 @@ impl Spec {
             Access::Search => search(c, who, voice),
             _ if !who.personal() || c["tools"] != true => false,
             Access::Personal => true,
+            Access::Planning => who == Who::Admin && !voice,
             Access::Mcp => crate::mcp::enabled(c, who, voice),
             Access::Host => host(c, who),
             Access::Script => script(c, who),
@@ -85,6 +87,7 @@ pub(crate) fn lookup(name: &str) -> Option<Spec> {
     use Scope::*;
     let (effect, access, scope) = match name {
         n if n.starts_with("mcp_") => (Query, Access::Mcp, Conversation),
+        "plan_steps" => (Query, Access::Planning, Conversation),
         "goodbye" => (Goodbye, Access::Voice, Conversation),
         "search" => (Query, Access::Search, Scheduled),
         "read_page" => (Query, Access::Web, Scheduled),

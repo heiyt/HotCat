@@ -11,6 +11,7 @@ pub const RECENT_MESSAGES: i64 = 24;
 mod goals;
 mod inbox;
 mod jobs;
+mod meaning;
 mod memory;
 pub use artifacts::AttachmentNotice;
 pub use memory::MemorySnapshot;
@@ -79,7 +80,17 @@ impl SpeechSettings {
         Ok(cfg)
     }
     pub fn greeting(&self) -> R<V> {
-        self.select(&["name", "chat_key", "chat_url", "model"])
+        self.select(&[
+            "name",
+            "chat_key",
+            "chat_url",
+            "model",
+            "astra_high",
+            "daily_key",
+            "daily_url",
+            "daily_model",
+            "model_fallback",
+        ])
     }
     pub fn synthesis(&self) -> R<V> {
         self.select(&["tts_key", "tts_url", "tts_model", "speaker"])
@@ -99,8 +110,10 @@ fn speech_settings_are_fresh_and_scoped() -> R<()> {
     assert_eq!(chat["chat_key"], "fixture");
     assert_eq!(speech["tts_key"], "fixture");
     assert!(chat.get("tts_key").is_none() && speech.get("chat_key").is_none());
+    assert_eq!(chat.as_object().unwrap().len(), 9);
+    assert_eq!(speech.as_object().unwrap().len(), 4);
+    assert!(speech.get("daily_key").is_none());
     for cfg in [chat, speech] {
-        assert_eq!(cfg.as_object().unwrap().len(), 4);
         assert!(cfg.get("persona").is_none() && cfg.get("print").is_none());
     }
     Ok(())
@@ -108,11 +121,16 @@ fn speech_settings_are_fresh_and_scoped() -> R<()> {
 pub fn defaults() -> V {
     let mut cfg = json!({
 "name":"热猫","wake":"你好热猫","voice":false,"identity":"open","save_guest_voice":true,"idle":30,"pause":600,
-"model":"deepseek-chat","chat_url":"https://api.deepseek.com/chat/completions","chat_key":"",
+"model":"gpt-6.3-astra","chat_url":"https://boluotoken.com/v1/chat/completions","chat_key":"",
 "engine":"classic","seed_key":"","seed_voice":voice::realtime::VOICES[0].0,
 "asr":"doubao","asr_url":"https://api.siliconflow.cn/v1/audio/transcriptions","asr_model":"FunAudioLLM/SenseVoiceSmall","asr_key":"",
 "tts_url":"https://api.siliconflow.cn/v1/audio/speech","tts_model":"FunAudioLLM/CosyVoice2-0.5B","speaker":"FunAudioLLM/CosyVoice2-0.5B:alex","tts_key":"",
 "persona":"你是一只机灵、温柔的桌面猫。用自然简洁的中文交流。","turn_steps":6,"auto_memory":true,"tools":true,"terminal":false,"scripts":false,"script_mode":"review","host_review":false,"edit":false,"files":false,"voice_create":false,"voice_read":false,"web":false,"guest_search":false,"volume":false,"notify":true,"serial":"","search_url":"","print":[]});
+    cfg["astra_high"] = json!(true);
+    cfg["daily_key"] = json!("");
+    cfg["daily_url"] = json!("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions");
+    cfg["daily_model"] = json!("qwen3.7-flash");
+    cfg["model_fallback"] = json!(true);
     cfg["proactive"] = json!(false);
     cfg["mcp"] = json!(false);
     cfg["reply_style"] = json!("natural");
@@ -122,9 +140,19 @@ pub fn defaults() -> V {
     cfg
 }
 
+pub fn model_ready(cfg: &V) -> bool {
+    ["chat", "daily"].iter().any(|s| {
+        !field(cfg, &format!("{s}_key")).trim().is_empty()
+            && !field(cfg, &format!("{s}_url")).trim().is_empty()
+    })
+}
 pub fn public(mut cfg: V) -> V {
-    for key in ["chat_key", "tts_key", "asr_key", "seed_key"] {
-        cfg[key] = json!(cfg[key].as_str().is_some_and(|s| !s.is_empty()));
+    if let Some(values) = cfg.as_object_mut() {
+        for (k, v) in values.iter_mut() {
+            if k.ends_with("_key") {
+                *v = json!(v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            }
+        }
     }
     cfg["print"] = json!(cfg["print"].as_array().is_some_and(|v| v.len() == 192));
     cfg
@@ -158,7 +186,16 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
         {
             let v: V = serde_json::from_str(&s)?;
             for (k, x) in v.as_object().ok_or("设置损坏")? {
-                cfg[k] = x.clone()
+                // Read the 1.4.0 daily profile without rewriting the database.
+                let target = match k.as_str() {
+                    "qwen_key" => "daily_key",
+                    "qwen_url" => "daily_url",
+                    "qwen_model" => "daily_model",
+                    _ => k.as_str(),
+                };
+                if target == k || v.get(target).is_none() {
+                    cfg[target] = x.clone()
+                }
             }
         }
         Ok(cfg)
@@ -241,7 +278,7 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
             return Err("请输入唤醒词".into());
         }
         voice_core::wake::validate(word)?;
-        for k in ["chat_url", "tts_url", "asr_url", "search_url"] {
+        for k in ["chat_url", "daily_url", "tts_url", "asr_url", "search_url"] {
             let s = cfg[k].as_str().unwrap_or_default().to_string();
             if k != "search_url" && p.get(k).is_some() && self.setting()?[k] != cfg[k] {
                 let key = k.replace("_url", "_key");
@@ -256,6 +293,15 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
                 {
                     return Err("接口需要 HTTPS 或本机地址".into());
                 }
+            }
+        }
+        for (prefix, model) in [("chat", "model"), ("daily", "daily_model")] {
+            let key = format!("{prefix}_key");
+            let address = format!("{prefix}_url");
+            if !field(&cfg, &key).trim().is_empty()
+                && (field(&cfg, model).trim().is_empty() || field(&cfg, &address).trim().is_empty())
+            {
+                return Err("已填写密钥的模型需要接口地址和模型名".into());
             }
         }
         self.save(&cfg)
@@ -478,4 +524,19 @@ mod tests {
         assert!(s.patch(&json!({"identity":"owner"})).is_err());
         Ok(())
     }
+}
+
+#[test]
+fn old_daily_profile_reads_without_key_leak_or_implicit_rewrite() -> R<()> {
+    let d = Store::open(":memory:".as_ref())?;
+    d.save(&json!({"qwen_model":"qwen-flash","qwen_url":"https://example.net/v1/chat/completions","qwen_key":"fixture-private"}))?;
+    let c = d.setting()?;
+    assert_eq!(c["daily_key"], "fixture-private");
+    assert_eq!(c["daily_model"], "qwen-flash");
+    assert!(!public(c).to_string().contains("fixture-private"));
+    d.patch(&json!({"daily_model":"custom/model"}))?;
+    assert_eq!(d.setting()?["daily_key"], "fixture-private");
+    d.patch(&json!({"daily_url":"https://example.org/v1/chat/completions"}))?;
+    assert_eq!(d.setting()?["daily_key"], "");
+    Ok(())
 }

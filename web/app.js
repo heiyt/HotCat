@@ -112,7 +112,7 @@ const toolLabels={
  request_script:'提交脚本',script_run:'执行脚本',script_reject:'拒绝脚本',script_status:'查询脚本状态',host_command:'主机命令',terminal_query:'终端查询',
  search:'搜索',read_page:'读取网页',remember:'保存记忆',correct_memory:'修正记忆',goodbye:'结束对话',
  background:'创建后台任务',condition:'设置触发条件',device_schedule:'定时控制设备',remind:'设置提醒',schedule:'创建定时任务',
- jobs:'查询任务',job_history:'查看执行记录',pause_job:'暂停任务',resume_job:'恢复任务',cancel:'取消任务'
+ plan_steps:'制定分步计划',jobs:'查询任务',job_history:'查看执行记录',pause_job:'暂停任务',resume_job:'恢复任务',cancel:'取消任务'
 };
 function renderActivity(events){
  const el=$('activity');
@@ -170,8 +170,18 @@ function display(){
  if(page==='devices'){
  const f=l.flow;
  if(f){
-  const progress=p=>p.source+' · '+p.stage+(p.tool?' · '+(toolLabels[p.tool]||p.tool):'')+(p.round?' · 第 '+p.round+' 轮':'')+(p.last_result?' · 上次回执 '+p.last_result:'');
+  const progress=p=>p.source+' · '+p.stage+(p.plan?' · 计划已完成 '+p.plan.join('/'):'')+(p.tool?' · '+(toolLabels[p.tool]||p.tool):'')+(p.round?' · 第 '+p.round+' 轮':'')+(p.last_result?' · 上次回执 '+p.last_result:'');
   const lines=[f.foreground?progress(f.foreground):'前台空闲'+(f.last_turn?' · 上轮'+f.last_turn:''),'后台运行 '+f.jobs.length+' / 2'+(f.last_job?' · 最近'+f.last_job:''),...f.jobs.map(progress)];
+  if(l.model_health){
+   const h=l.model_health,minutes=Math.floor(l.uptime_s/60);
+   lines.push('已运行 '+Math.floor(minutes/60)+' 小时 '+minutes%60+' 分钟 · 模型请求进行中 '+h.pending+'，完成 '+h.completed+'，重试 '+h.retries+'，失败 '+h.failures);
+   const r=h.routing;
+   if(r){
+    const low=[r.daily_low?'日常':'',r.complex_low?'复杂':''].filter(Boolean);
+    lines.push('最近模型 · '+(r.last_slot?(r.last_model||r.last_slot)+'（'+r.route_reason+'）':'尚未调用')+' · 余额切换 '+r.switches+' 次'+(low.length?' · '+low.join('、')+'模型近期额度不足':''));
+   }
+   lines.push('语音故障 '+f.audio_faults+' 次 · 已恢复 '+f.audio_recoveries+' 次');
+  }
   if(f.mcp)lines.push('本轮 MCP · '+f.mcp);
   if(l.tone){
    const mood={happy:'开心',sad:'低落',playful:'俏皮',curious:'好奇',angry:'生气',surprised:'惊讶',sleepy:'困倦'};

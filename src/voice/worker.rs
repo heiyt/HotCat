@@ -24,7 +24,7 @@ const FLUSH: u8 = 7;
 const ERROR: u8 = 255;
 const MAX_PCM: usize = 12_000_000;
 const DEADLINE: Duration = Duration::from_secs(4);
-const CLOSE_GRACE: Duration = Duration::from_millis(750);
+const CLOSE_GRACE: Duration = Duration::from_millis(1800);
 
 // Keep the process handle until waitpid confirms exit, even after SIGKILL.
 // A D-state kernel thread must not cause a fork loop.
@@ -97,6 +97,7 @@ pub(super) struct Device {
     playing: bool,
     level: u32,
     managed: bool,
+    broken: bool,
 }
 impl Device {
     pub fn open() -> R<Self> {
@@ -141,6 +142,7 @@ impl Device {
             playing: false,
             level: 0,
             managed: false,
+            broken: false,
         })
     }
     #[cfg(test)]
@@ -194,7 +196,16 @@ impl Device {
         self.playing = true;
         Ok(())
     }
+    // A partial frame leaves both sides out of sync. Never reuse that socket.
+    // A recognizer or provider error does not poison the PCM connection.
+    pub fn broken(&self) -> bool {
+        self.broken
+    }
     fn request(&mut self, op: u8) -> R<()> {
+        if self.broken {
+            return Err("音频连接已失效".into());
+        }
+        self.broken = true;
         self.commands.push(op);
         self.link
             .write_all(&self.commands)
@@ -214,6 +225,7 @@ impl Device {
         }
         self.playing = status[0] != 0;
         self.level = u32::from(status[1]);
+        self.broken = false;
         Ok(())
     }
     pub fn flush(&mut self) -> R<()> {
@@ -223,7 +235,9 @@ impl Device {
         self.request(READ)
             .map_err(|e| format!("采集帧失败 · {e}"))?;
         let mut data = [0u8; 640];
-        self.link.read_exact(&mut data)?;
+        self.link
+            .read_exact(&mut data)
+            .inspect_err(|_| self.broken = true)?;
         Ok(Some(std::array::from_fn(|i| {
             i16::from_le_bytes([data[i * 2], data[i * 2 + 1]])
         })))
@@ -451,6 +465,8 @@ mod tests {
         b.write_all(&[1, 23, 42])?;
         b.shutdown(std::net::Shutdown::Write)?;
         assert!(dev.read().is_err());
+        assert!(dev.broken());
+        assert!(dev.flush().is_err());
         assert!(dev.enqueue(&[1], 0).is_err());
         Ok(())
     }

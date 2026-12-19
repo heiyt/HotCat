@@ -4,6 +4,18 @@ use super::*;
 pub(super) fn apply(app: &App, before: &V, after: &V) {
     let changed = |keys: &[&str]| keys.iter().any(|k| before[*k] != after[*k]);
     if changed(&[
+        "chat_url",
+        "chat_key",
+        "model",
+        "daily_url",
+        "daily_key",
+        "daily_model",
+        "astra_high",
+        "model_fallback",
+    ]) {
+        app.model.reset_routes();
+    }
+    if changed(&[
         "persona",
         "name",
         "tone_continuity",

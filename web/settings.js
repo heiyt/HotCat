@@ -6,7 +6,7 @@ const groups=[
  ['语音识别',{asr:'识别服务',asr_key:'API Key',asr_url:'识别接口',asr_model:'识别模型',pause:'停顿断句（毫秒）'},'classic'],
  ['语音合成',{tts_url:'合成接口',tts_model:'合成模型',speaker:'音色 ID',tts_key:'API Key'},'classic'],
  ['声纹与身份',{identity:'身份判断'},'classic'],
- ['对话模型',{chat_url:'对话接口',model:'模型名',chat_key:'API Key',turn_steps:'每轮模型步数上限'}],
+ ['对话模型',{daily_url:'日常模型 · 接口地址',daily_model:'日常模型 · 模型名',daily_key:'日常模型 · API Key',chat_url:'复杂模型 · 接口地址',model:'复杂模型 · 模型名',chat_key:'复杂模型 · API Key',astra_high:'Astra 高强度推理',model_fallback:'余额不足时自动切换',turn_steps:'每轮模型步数上限'}],
  ['角色与记忆',{name:'机器人名称',persona:'性格和语气',reply_style:'主人对话风格',tone_continuity:'延续本次聊天的表达情绪',auto_memory:'允许自动记忆'}],
  ['系统与通知',{tools:'启用工具调用',volume:'允许音量、静音和亮度控制',notify:'待唤醒时语音通知',proactive:'空闲时主动跟进目标',quiet_start:'免打扰开始（设备本地时间 0–23 时）',quiet_end:'免打扰结束（同一时刻为关闭）',serial:'串口（留空模拟）'}],
  ['终端工具',{execution:'执行权限',host_review:'允许申请主机命令',mcp:'本机 MCP 只读查询'}],
@@ -19,7 +19,7 @@ const prefIcons={
  asr:'M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4',
  tts_url:'M3 9h4l5-4v14l-5-4H3zM16 8q4 4 0 8m3-11q7 7 0 14',
  identity:'M4 10a8 8 0 0 1 16 0m-16 4v3m4-2v-5a4 4 0 0 1 8 0v4q0 5-2 7M12 10q0 8-2 10m10-6v3',
- chat_url:'M7 18l-4 3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3zM8 9h8m-8 4h5',
+ daily_url:'M7 18l-4 3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3zM8 9h8m-8 4h5',
  name:'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
  tools:'M4 6h8m4 0h4M4 12h3m4 0h9M4 18h10m4 0h2M12 4v4M8 10v4m7 2v4',
  execution:'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM7 9l3 3-3 3m6 0h4',
@@ -43,7 +43,7 @@ function refreshSummaries(form){
   [f.asr,selected(f.asr)],
   [f.tts_url,f.tts_key.value||prefs.initial.tts_key?'已配置':'待配置'],
   [f.identity,selected(f.identity)],
-  [f.chat_url,f.model.value||'待配置'],
+  [f.daily_url,[f.daily_key.value||prefs.initial.daily_key?f.daily_model.value:'',f.chat_key.value||prefs.initial.chat_key?f.model.value:''].filter(Boolean).join(' + ')||'待配置'],
   [f.namedItem('name'),f.namedItem('name').value],
   [f.tools,f.tools.checked?'工具已开启':'工具已关闭'],
   [f.execution,!f.tools.checked?'工具已关闭':selected(f.execution)],
@@ -64,7 +64,10 @@ const hints={
  voice_create:'需要开启工作区和声纹识别。不能覆盖或删除已有文件。纯豆包通话没有工具权限。',
  voice_read:'需先允许主人语音新建文件。开启后可列出、读取已有文件，自动脚本可使用工作区快照。文件内容可能发送给对话模型。',
  seed_key:'使用火山引擎豆包实时语音交互的密钥，与经典模式识别密钥分别保存。连接固定到豆包服务，模型 1.2.6.1，使用可能计费。',
- chat_url:'供文字聊天、经典语音和模型任务使用。纯豆包通话不调用这里的模型。'
+ daily_url:'两路分别填写兼容 OpenAI 流式对话的完整地址，例如 https://example.com/v1/chat/completions。只配置一路时，所有问题由它回答。',
+ daily_model:'唤醒和普通对话优先用这里的模型。Qwen3.7-Flash 默认关闭思考。',
+ model:'复杂任务优先用这里的模型。以“用日常模型”或“用复杂模型”开头可以指定优先顺序。',
+ model_fallback:'两家均配置时，明确欠费后可将本轮对话、相关记忆与已有回执提交给另一家，最多切换一次，5 分钟内优先避开欠费方。'
 };
 function refreshMode(form){
  const seed=form.elements.engine.value==='seeduplex';
@@ -74,6 +77,8 @@ function refreshMode(form){
   if(panel.hidden)panel.open=false;
  }
  refreshSummaries(form);
+ const high=form.elements.astra_high.closest('label');
+ high.hidden=form.elements.model.value.trim()!=='gpt-6.3-astra';
  for(const key of ['asr_model','asr_url'])form.elements[key].closest('label').hidden=form.elements.asr.value!=='file';
  for(const key of ['voice_create','voice_read','guest_search','notify']){
   const label=form.elements[key].closest('label');
@@ -152,7 +157,7 @@ function initSettings(){
   }
   collapse.disabled=!f.querySelector('details[open]');
  },true);
- f.oninput=()=>{prefs.dirty=true;refreshSummaries(f)};
+ f.oninput=e=>{prefs.dirty=true;if(e.target.name==='model')refreshMode(f);else refreshSummaries(f)};
  f.onchange=()=>{prefs.dirty=true;refreshMode(f)};
  f.onsubmit=async e=>{
   e.preventDefault();

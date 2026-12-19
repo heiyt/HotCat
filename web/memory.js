@@ -1,7 +1,25 @@
 'use strict';
 let memorySnapshot,editingMemory;
 function initMemory(){
- const results=$('recallResults');
+ const results=$('recallResults'),review=$('memoryReview');
+ $('reviewMemories').onclick=async()=>{
+  const version=memorySnapshot;
+  try{
+   const rows=await request('review_memories');
+   if(version!==memorySnapshot)return;
+   review.replaceChildren(elem('p',rows.length?'这些个人记录可能矛盾，已暂停用于回答。请核对并修改或忘记过时的内容。':'未发现明显冲突。仅检查常见的姓名、称呼、居住地和偏好等明确表述。'));
+   for(const record of rows){
+    const box=elem('div','','box');
+    box.append(elem('small',record.slot),elem('p',record.text),btn('核对并修改',()=>openMemory(record)),btn('忘记这条',()=>{
+     if(confirm('忘记「'+record.text+'」？')){
+      memorySnapshot=undefined;
+      act('forget',{id:record.id,rev:record.rev,previous:record.text});
+     }
+    }));
+    review.append(box);
+   }
+  }catch(err){note(err.message)}
+ };
  $('recallForm').onsubmit=async e=>{
   e.preventDefault();
   const text=e.target.elements.query.value.trim();
@@ -9,7 +27,7 @@ function initMemory(){
   try{
    const rows=await request('recall_preview',{text});
    if(memorySnapshot!==version||$('recallForm').elements.query.value.trim()!==text)return;
-   results.replaceChildren(...rows.map(r=>elem('p',(r.related?'共同主题 · ':'')+r.text)));
+   results.replaceChildren(...rows.map(r=>elem('p',(r.conflict?'待核对 · ':r.related?'共同主题 · ':r.concept?'相关概念 · ':'')+r.text)));
    if(!rows.length)results.textContent='没有有效记忆';
   }catch(err){results.textContent=err.message}
  };
@@ -55,6 +73,7 @@ function renderMemories(records){
  if(signature===memorySnapshot)return;
  memorySnapshot=signature;
  $('recallResults').replaceChildren();
+ $('memoryReview').replaceChildren();
  const list=$('memories');
  list.replaceChildren();
  if(!records.length){list.textContent='还没有长期记忆。';return}

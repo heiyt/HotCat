@@ -54,6 +54,7 @@ impl Actions {
             name if name.starts_with("mcp_") => {
                 self.mcp.as_mut().ok_or("没有 MCP 会话")?.call(name, args)
             }
+            "plan_steps" => self.planner.begin_steps(args),
             "correct_memory" => self.memory.correct(&a.db(), args),
             "host_command" if t.job == 0 => {
                 let result = terminal::host::run(
@@ -154,6 +155,11 @@ impl Actions {
             .finish_turn_tool(ticket, receipt.state, receipt.reason)?;
         a.emit(Event::Result(t.lane(), receipt.state.label()));
         self.sources.record(n, &args, &outcome);
+        self.planner
+            .feedback(n, receipt.state == db::ToolState::Complete);
+        if let Some((done, total)) = self.planner.progress() {
+            a.emit(Event::PlanProgress(t.lane(), done, total));
+        }
         self.ledger.record(receipt);
         let result = match outcome {
             Ok(s) => {

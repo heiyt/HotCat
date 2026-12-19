@@ -54,7 +54,7 @@ dialog.pair button{min-height:44px}
 #goalHelp{font-size:14px;line-height:1.6}
 #goalForm{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:12px;align-items:end}
 #goalForm label{display:grid;gap:5px;min-width:0;font-size:14px}
-#goalForm :is(select,input){width:100%;min-width:0}
+#goalForm :is(select,input,textarea){width:100%;min-width:0}
 #goalList .job{overflow-wrap:anywhere}
 #goalList .jobActions{flex-wrap:wrap}
 .jobHeading{justify-content:space-between;margin-bottom:16px}
@@ -106,8 +106,10 @@ dialog.pair button{min-height:44px}
 #fileHeading{margin:0;overflow-wrap:anywhere}
 #filePanel{margin-top:14px;max-height:55dvh;overflow:auto;overscroll-behavior:contain}
 #filePanel:empty,#fileActions:empty,#fileError:empty{display:none}
-#filePanel form{display:flex;gap:10px;padding:4px}
-#filePanel input{flex:1}
+#filePanel form{display:flex;flex-wrap:wrap;gap:10px;padding:4px}
+#filePanel input{flex:1 1 190px}
+#filePanel select{flex:1 0 auto}
+@media(max-width:540px){#filePanel input{flex-basis:100%}}
 #fileError{color:#a1331c;margin:14px 0 0;overflow-wrap:anywhere}
 #fileActions{margin-top:16px;padding:0}
 .fileContent{font:14px/1.75 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f6f0;padding:16px;margin:0;border-radius:12px}

@@ -1,7 +1,7 @@
 //! Chat state has no dependency on HTTP, audio, the model or App.
 //! Callers serialize transitions with dispatch. Reads only need a short
 //! local lock. Never acquire a DB guard from inside a state lock.
-use crate::{db, field, sources, Who, R, V};
+use crate::{db, sources, Who, R, V};
 use serde_json::json;
 use std::sync::{
     atomic::{AtomicU64, Ordering::SeqCst},
@@ -111,7 +111,7 @@ impl Manager {
         background: bool,
     ) -> R<Option<Input>> {
         let cfg = d.setting()?;
-        if field(&cfg, "chat_key").trim().is_empty() {
+        if !db::model_ready(&cfg) {
             return Err("请先配置对话 API Key".into());
         }
         if who.personal() {
@@ -351,6 +351,6 @@ fn voice_takeover_reports_cancelled_messages() -> R<()> {
     }
     let mut state = json!({"live":{}});
     s.snapshot(&mut state, String::new(), true, &V::Null);
-    assert!(field(&state["live"], "queue_warning").contains("2 条"));
+    assert!(crate::field(&state["live"], "queue_warning").contains("2 条"));
     Ok(())
 }

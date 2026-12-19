@@ -75,6 +75,12 @@ def fifo():
 
 
 def null_audio():
+    for _ in range(5):
+        audio_cycle()
+    print('PASS 5 independent audio starts, ALSA null, 50 PCM frames, 5 graceful releases', flush=True)
+
+
+def audio_cycle():
     # Never open ALSA with the default host configuration.
     cfg = f.root / 'null.conf'
     cfg.write_text('pcm.!default { type null }\n')
@@ -93,13 +99,12 @@ def null_audio():
                 a.sendall(bytes([1]))
                 frame = a.recv(642, socket.MSG_WAITALL)
                 assert len(frame) == 642
-            p.kill()
-            p.wait(5)
+            a.shutdown(socket.SHUT_WR)
+            assert p.wait(6) == 0, "audio worker failed to release both streams"
             assert a.recv(1) == b''
         finally:
             if p.poll() is None:
                 p.kill()
-    print('PASS separate audio process, ALSA null, 10 PCM frames, process exit', flush=True)
 
 
 def profile():

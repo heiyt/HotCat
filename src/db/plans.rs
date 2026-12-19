@@ -79,7 +79,7 @@ impl Plan {
         }
         if (self.run_model || matches!(self.kind.as_str(), "后台任务" | "定时执行"))
             && self.device.is_none()
-            && field(cfg, "chat_key").trim().is_empty()
+            && !model_ready(cfg)
         {
             return Err("请先配置对话 API Key".into());
         }

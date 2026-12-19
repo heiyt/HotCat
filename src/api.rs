@@ -37,6 +37,8 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             let mut v = {
                 let live = a.live.lock().unwrap();
                 let mut v = json!({"live":*live,"version":env!("CARGO_PKG_VERSION")});
+                v["live"]["uptime_s"] = json!(a.started.elapsed().as_secs());
+                v["live"]["model_health"] = a.model.health();
                 v["live"]["tone"] = json!(live.tone.get(std::time::Instant::now()));
                 v
             };
@@ -163,6 +165,7 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             a.db()
                 .goal_action(id, job_revision(&x["rev"])?, field(&x, "action"))?;
         }
+        "review_memories" => return Ok(V::Array(a.db().review_memories()?)),
         "recall_preview" => {
             if txt.is_empty() || txt.len() > 1200 {
                 return Err("请输入简短问题".into());

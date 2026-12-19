@@ -71,19 +71,22 @@ async function listFiles(){
   }
  }catch(e){if(key===fileRequest){$('fileHint').textContent='';$('fileError').textContent=e.message}}
 }
-// Keep the original extension for documents. Never give a model-generated
-// page a renderable text/html blob in the authenticated management origin.
-function downloadName(name,binary){
- const safe=name.replace(/[\u202a-\u202e\u2066-\u2069]/g,'');
- if(/\.(html?|png|jpg|jpeg|webp|pdf|zip|xlsx|pptx|docx|mp3|wav|mp4|tsv|md|txt|json|log|csv|rst|yaml|toml|py|rs|c|cpp|h|bin)$/i.test(safe))return safe;
- return safe+(binary?'.bin':'.txt');
-}
+// Warn before downloading programs. Ignore trailing dots/spaces when checking
+// Windows extensions and strip direction controls that can disguise the suffix.
+const runnableFile=/\.(exe|com|scr|msi|msp|msix|appx|bat|cmd|ps1|psm1|vbs|vbe|js|jse|mjs|cjs|wsf|wsh|hta|lnk|url|reg|cpl|jar|py|pyw|sh|bash|zsh|command|desktop|appimage|apk|dmg|pkg|deb|rpm)$/i;
 function downloadFile(file){
+ const name=file.name.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,'');
+ if(!name){note('文件名无效，请先在工作区重命名。');return}
+ const warning=[];
+ if(name!==file.name)warning.push('文件名包含可能掩盖后缀的方向控制符，下载时已移除。');
+ if(runnableFile.test(name.replace(/[. ]+$/,'')))warning.push('该文件可能运行程序或命令。请只打开来源可信的文件。');
+ if(warning.length&&!confirm(warning.join('\n')+'\n\n确认下载「'+name+'」？'))return;
  const binary=typeof file.base64==='string';
  const bytes=binary?Uint8Array.from(atob(file.base64),c=>c.charCodeAt(0)):file.content;
+ // Never render a generated page as HTML in the authenticated management origin.
  const blob=new Blob([bytes],{type:'application/octet-stream'});
  const a=document.createElement('a');
- a.download=downloadName(file.name,binary);
+ a.download=name;
  a.href=URL.createObjectURL(blob);
  document.body.append(a);
  a.click();a.remove();
@@ -111,15 +114,23 @@ async function previewFile(file,saved=false){
 }
 function saveReply(line,active){
  const key=fileScreen('保存这条回复');
- $('fileHint').textContent='保存原文到热猫主机。同名文件不会被覆盖。';
+ $('fileHint').textContent='保存回复原文，文件名和后缀均可修改。同名文件不会被覆盖。';
  const form=elem('form','');
  const name=elem('input','');
  name.placeholder='文件名';name.required=true;name.maxLength=120;
  name.setAttribute('aria-label','工作区文件名');
  const subject=(line.content.split('\n').find(s=>s.trim())||'回复').replace(/[\\/:*?"<>|#\u0000-\u001f]/g,'').trim().replace(/^\.+/,'');
  name.value=(Array.from(subject).slice(0,24).join('')||'回复')+'.md';
+ const format=elem('select','');
+ format.setAttribute('aria-label','保存格式');
+ format.append(new Option('Markdown (.md)','.md'),new Option('纯文本 (.txt)','.txt'),new Option('自定义',''));
+ name.oninput=()=>{format.value=name.value.trim().match(/\.(md|txt)$/i)?.[0].toLowerCase()||''};
+ format.onchange=()=>{
+  name.value=name.value.trim().replace(/\.(md|txt)$/i,'')+format.value;
+  if(!format.value)name.focus();
+ };
  const submit=elem('button','保存','accent');
- form.append(name,submit);
+ form.append(name,format,submit);
  $('filePanel').append(form);
  const d=$('fileBrowser');
  const busy=s=>{submit.disabled=s;$('closeFiles').disabled=s;d.oncancel=s?e=>e.preventDefault():null};

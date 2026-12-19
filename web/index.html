@@ -43,7 +43,7 @@
 </svg>
 <h1 id="phase" aria-live="polite" aria-atomic="true"></h1><small id="who"></small><div class="row center"><button class="accent" id="talk" disabled>直接对话</button></div></div>
 </section>
-<section hidden id="memory" class="pane"><h1>长期记忆</h1><p>主人在不同聊天中共享这些记忆。访客无法调用。</p><details id="recallPanel"><summary>预览记忆检索</summary><p>只在本机查找。相同的主题标签可以串起多条记忆。未匹配的部分会按重要度和时间补充。</p><form class="row" id="recallForm"><input name="query" maxlength="400" required aria-label="预览问题" placeholder="试着输入一个问题"><button type="submit">查看结果</button></form><div id="recallResults" aria-live="polite"></div></details><button id="add" class="accent">＋ 添加记忆</button><div id="memories"></div></section>
+<section hidden id="memory" class="pane"><h1>长期记忆</h1><p>主人在不同聊天中共享这些记忆。访客无法调用。</p><details id="recallPanel"><summary>预览记忆检索</summary><p>只在本机查找。相同的主题标签可以串起多条记忆。未匹配的部分会按重要度和时间补充。</p><form class="row" id="recallForm"><input name="query" maxlength="400" required aria-label="预览问题" placeholder="试着输入一个问题"><button type="submit">查看结果</button></form><div id="recallResults" aria-live="polite"></div></details><div class="row"><button id="add" class="accent">＋ 添加记忆</button><button class="flat" id="reviewMemories">核对矛盾记忆</button></div><div id="memoryReview" aria-live="polite"></div><div id="memories"></div></section>
 <section hidden id="tasks" class="pane">
  <div class="row jobHeading"><h1>任务中心</h1><div class="row"><button id="taskFiles" class="flat">文件</button><button id="newJob" class="accent">＋ 新建任务</button></div></div>
  <details class="box" id="goalPanel">
@@ -52,9 +52,9 @@
   <div id="goalList"></div>
   <form id="goalForm">
    <label>目标<input name="title" maxlength="120" required placeholder="例如，完成外壳打样"></label>
-   <label>下一步<input name="next" maxlength="120" required placeholder="例如，核对装配间隙"></label>
+   <label>行动步骤（每行一步，最多 8 步）<textarea name="next" rows="3" maxlength="1000" required placeholder="核对装配间隙&#10;打印样件&#10;检查配合"></textarea></label>
    <label>何时跟进<select name="delay"><option value="3600">一小时后</option><option value="86400" selected>一天后</option><option value="604800">一周后</option><option value="2592000">30 天后</option></select></label>
-   <label>关联后台任务<select name="job"><option value="">不关联</option></select></label>
+   <label>首步关联后台任务<select name="job"><option value="">不关联</option></select></label>
    <button type="submit" class="accent">添加目标</button>
   </form>
  </details>

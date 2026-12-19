@@ -449,8 +449,15 @@ impl<P: Profile> Audio<P> {
         }
     }
     pub fn release_device(&mut self) -> u32 {
-        // Output was built first. Join capture before dropping playback.
-        while let Some(stream) = self._streams.pop() {
+        // Stop queuing sound before either stream is closed. Some USB devices
+        // cannot pause, so closing must not depend on successful pause calls.
+        self.stop();
+        for stream in &self._streams {
+            let _ = stream.pause();
+        }
+        // Playback was still running during the observed capture-close stall.
+        // Retire it first, and never attempt another device open in this worker.
+        for stream in self._streams.drain(..) {
             drop(stream);
         }
         self.rate

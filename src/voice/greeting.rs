@@ -30,8 +30,9 @@ impl Request {
             json!({"role":"user","content":"刚刚开启了语音对话，请回应一声。"}),
         ];
         let mut bytes = 0;
-        let reply = providers::chat_with_timeout(
-            cfg,
+        let mut route = voice.model.route(cfg, "");
+        let reply = voice.model.stream(
+            &mut route,
             &messages,
             &[],
             |part| {
@@ -43,6 +44,7 @@ impl Request {
                 Ok(())
             },
             self.remaining(voice)?,
+            || self.remaining(voice).is_ok(),
         )?;
         let (text, mood, strength) = dialog::clean(&reply.text, true);
         let text = text.trim().replace("**", "");
@@ -143,6 +145,34 @@ mod tests {
         req.respond(Response::from_string(format!(
             "data: {chunk}\n\ndata: [DONE]\n\n"
         )))?;
+        Ok(())
+    }
+
+    #[test]
+    fn greeting_uses_daily_then_switches_without_personal_context() -> R<()> {
+        let (app, server, _) = fixture()?;
+        app.db().patch(
+            &json!({"daily_url":format!("http://{}/daily",server.server_addr()),"daily_key":"daily"}),
+        )?;
+        let greetings = Greetings::new(app.voice.clone());
+        greetings.start(app.stop())?;
+        let mut first = server
+            .recv_timeout(Duration::from_secs(3))?
+            .ok_or("没有请求日常模型")?;
+        assert_eq!(first.url(), "/daily");
+        let body: V = serde_json::from_reader(first.as_reader())?;
+        assert_eq!(body["enable_thinking"], false);
+        assert!(!body.to_string().contains("私人"));
+        first.respond(Response::empty(402))?;
+        respond(model_request(&server)?, "在呢")?;
+        let tts = server
+            .recv_timeout(Duration::from_secs(3))?
+            .ok_or("没有请求语音合成")?;
+        assert_eq!(tts.url(), "/tts");
+        tts.respond(Response::from_data(voice_core::audio::wav(&[135; 1600])))?;
+        let (_, result) = greetings.results.recv_timeout(Duration::from_secs(3))?;
+        assert_eq!(result?.speech.text, "在呢");
+        assert_eq!(app.model.health()["routing"]["switches"], 1);
         Ok(())
     }
 

@@ -62,6 +62,13 @@ pub(crate) fn prepare(raw: &[V], allowed: &[&str], tools: &[V]) -> R<Vec<Call>> 
             .find(|x| x["function"]["name"] == call.name)
             .ok_or("工具未开放")?["function"]["parameters"];
         let props = &schema["properties"];
+        if call.name == "plan_steps" {
+            if raw.len() != 1 {
+                return Err("分步计划需要单独提交".into());
+            }
+            super::steps::validate(&call.args, &props["steps"])?;
+            continue;
+        }
         let object = call.args.as_object_mut().ok_or("参数应为对象")?;
         if call.name == "background"
             && object.contains_key("output_name")

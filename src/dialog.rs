@@ -57,6 +57,7 @@ impl Turn {
     }
     fn run(&self, cfg: V, mut history: Vec<V>, output_name: &str) -> R<Reply> {
         let questions = db::Questions::from_history(&history);
+        let route = self.app.model.route(&cfg, questions.current);
         let (prompt, snapshot) = self.prompt(&cfg, output_name, &questions)?;
         // Capture the answer visible at submission. Later chat changes cannot retarget a save.
         let previous = history
@@ -79,7 +80,7 @@ impl Turn {
                 }
             }
         }
-        let mut model = model::Conversation::new(&cfg, prompt, history);
+        let mut model = model::Conversation::new(&cfg, prompt, history, route);
         let entry = if self.job > 0 {
             agent::Entry::Job {
                 scheduled: self.scheduled,
@@ -114,7 +115,10 @@ impl Turn {
             self.app.emit(Event::Model(self.lane(), step + 1));
             let answer = match model.next(self, &actions, tools, step == 0) {
                 Ok(step) => step,
-                Err(_) if actions.ledger.problem(self.job > 0).is_some() => {
+                Err(_)
+                    if actions.ledger.problem(self.job > 0).is_some()
+                        || actions.planner.incomplete().is_some() =>
+                {
                     self.check()?;
                     model::Step::Text {
                         body: String::new(),
@@ -181,7 +185,17 @@ impl Turn {
         let a = &self.app;
         let (mut text, mood, strength) = clean(&body, true);
         let mut outcome = db::JobOutcome::Complete;
-        if let Some((status, detail)) = actions.ledger.problem(self.job > 0) {
+        if let Some((partial, detail)) = actions.planner.incomplete() {
+            outcome = if partial {
+                db::JobOutcome::Partial
+            } else {
+                db::JobOutcome::Failed
+            };
+            text = detail;
+            if let Some((_, why)) = actions.ledger.problem(false) {
+                text.push_str(&why);
+            }
+        } else if let Some((status, detail)) = actions.ledger.problem(self.job > 0) {
             if self.job > 0 && (status == db::JobOutcome::Failed || !output_name.is_empty()) {
                 return Err(detail.into());
             }

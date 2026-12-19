@@ -32,7 +32,7 @@ impl MemorySnapshot {
     }
 }
 
-fn normalized(t: &str) -> String {
+pub(super) fn normalized(t: &str) -> String {
     t.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -82,6 +82,7 @@ pub(super) fn terms(text: &str) -> HashSet<String> {
             last = Some(c);
         }
     }
+    meaning::expand(text, &mut keys);
     keys
 }
 // Exact, user-editable links. Never associate on a single common character.
@@ -99,6 +100,10 @@ fn index_topics(c: &Connection, id: i64, topics: &str) -> R<()> {
     Ok(())
 }
 fn index(c: &Connection, id: i64, text: &str, topics: &str) -> R<()> {
+    meaning::index(c, id, text)?;
+    index_terms(c, id, text, topics)
+}
+fn index_terms(c: &Connection, id: i64, text: &str, topics: &str) -> R<()> {
     index_topics(c, id, topics)?;
     c.execute("DELETE FROM memory_terms WHERE memory=?", [id])?;
     let mut insert = c.prepare_cached("INSERT INTO memory_terms(memory,term) VALUES(?,?)")?;
@@ -144,7 +149,7 @@ pub(super) fn initialize(c: &Connection) -> R<()> {
                 "UPDATE memories SET created=at,norm=? WHERE id=?",
                 params![normalized(&text), id],
             )?;
-            index(&tx, id, &text, "")?;
+            index_terms(&tx, id, &text, "")?;
         }
     }
     if !tx.query_row(
@@ -154,6 +159,7 @@ pub(super) fn initialize(c: &Connection) -> R<()> {
     )? {
         tx.execute_batch("ALTER TABLE memories ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;")?;
     }
+    meaning::initialize(&tx)?;
     if new_index {
         let mut q = tx.prepare("SELECT id,topics FROM memories WHERE topics<>''")?;
         let mut rows = q.query([])?;
@@ -229,7 +235,10 @@ impl Store {
             (SELECT id FROM memories WHERE owner='owner' AND importance>=4 AND (expires IS NULL OR expires>?2)
              ORDER BY importance DESC,confidence DESC,at DESC,id DESC LIMIT 6)
         )
-        SELECT {FIELDS},related.boost FROM memories LEFT JOIN scores ON scores.memory=id LEFT JOIN related ON related.memory=id
+        SELECT {FIELDS},related.boost,
+            (SELECT slot FROM conflicting_memories WHERE memory=memories.id),
+            EXISTS(SELECT 1 FROM hits WHERE hits.memory=memories.id AND hits.term LIKE '~%' AND hits.weight=1.0)
+        FROM memories LEFT JOIN scores ON scores.memory=id LEFT JOIN related ON related.memory=id
         WHERE id IN candidates AND owner='owner' AND (expires IS NULL OR expires>?2)
         ORDER BY coalesce(score,0)+coalesce(related.boost,0) DESC,importance DESC,confidence DESC,at DESC,id DESC LIMIT 30"))?;
         let mut rows = query.query(params![keys, now(), prior])?;
@@ -239,6 +248,13 @@ impl Store {
             let mut v: V = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
             if row.get::<_, Option<f64>>(1)?.is_some() {
                 v["related"] = json!(true);
+            }
+            if let Some(slot) = row.get::<_, Option<String>>(2)? {
+                v["conflict"] = json!(true);
+                v["review"] = json!(slot);
+            }
+            if row.get::<_, bool>(3)? {
+                v["concept"] = json!(true);
             }
             let len = field(&v, "text").len() + field(&v, "topics").len();
             if bytes + len <= 6000 {

@@ -9,6 +9,7 @@ use std::{
 
 mod calls;
 mod recovery;
+mod steps;
 pub(crate) use calls::{prepare, Call};
 const MAX_SCRIPTS: usize = 2;
 const MAX_CALLS: usize = 24;
@@ -42,6 +43,8 @@ pub fn catalog(
             tools::permissions::job_tool(name, scheduled)
                 && (name != "save_file" || !reserved_output)
         });
+    } else {
+        steps::expose(&mut tools, cfg, who, voice);
     }
     tools
 }
@@ -59,6 +62,8 @@ pub struct Planner {
     queued: bool,
     runs: usize,
     attempts: usize,
+    last_fresh: Option<usize>,
+    sequence: steps::Sequence,
     read_step: Option<usize>,
     history_read: bool,
     skipped: Option<&'static str>,
@@ -81,6 +86,8 @@ impl Planner {
             goodbye: false,
             runs: 0,
             attempts: 0,
+            last_fresh: None,
+            sequence: Default::default(),
             read_step: None,
             history_read: false,
             skipped: None,
@@ -117,7 +124,10 @@ impl Planner {
     }
     // Reserve the final request for a summary even after a successful step.
     pub fn offer(&self, step: usize, catalog: &[V], linked: bool) -> Vec<V> {
-        if step >= self.rounds - 1 || self.attempts >= MAX_CALLS {
+        if step >= self.rounds - 1
+            || self.attempts >= MAX_CALLS
+            || self.last_fresh.is_some_and(|last| step > last + 1)
+        {
             return Vec::new();
         }
         catalog
@@ -137,6 +147,9 @@ impl Planner {
         if calls.len() > MAX_CALLS - self.attempts {
             return Err("超过本轮 24 次工具预算，未执行这批操作".into());
         }
+        if self.sequence.active() && (calls.len() != 1 || !self.sequence.allows(&calls[0].name)) {
+            return Err("每轮只能执行计划中的当前一步".into());
+        }
         calls.into_iter().map(|c| c.resolve(previous)).collect()
     }
     // Also applied between calls in a single model response. Data obtained by
@@ -152,8 +165,13 @@ impl Planner {
     // Some(step) means this call was already present in the same model response.
     // None is the next model request, after it has seen the untrusted data.
     fn blocked(&self, n: &str, step: Option<usize>) -> Option<&'static str> {
-        if n.starts_with("mcp_") && self.attempts > usize::from(step.is_some()) {
-            return Some("MCP 查询需在新一轮单独提出。");
+        if !self.sequence.allows(n) {
+            return Some("步骤未通过计划检查，未执行。");
+        }
+        if (n == "plan_steps" || n.starts_with("mcp_"))
+            && self.attempts > usize::from(step.is_some())
+        {
+            return Some("该请求需在新一轮单独提出。");
         }
         if self.queued {
             return Some("已有任务或脚本提交，后续操作未执行。请先查看提交结果。");
@@ -221,6 +239,7 @@ impl Planner {
             }
             return Ok(Decision::Cached(r.clone()));
         }
+        self.last_fresh = Some(step);
         self.external |= matches!(n, "read_page" | "search");
         if n == "read_file" {
             self.read_step = Some(step);

@@ -6,10 +6,11 @@ const fs=require('node:fs');
 const path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../web/files.js'),'utf8');
 
-function download(file){
- let blob,clicked,revoked;
+function download(file,approve){
+ let blob,clicked,revoked,warning;
  const ctx={
   Blob,atob,IntersectionObserver:class {},
+  confirm(message){assert.notEqual(approve,undefined,'unexpected warning');warning=message;return approve},
   document:{
    createElement(tag){
     assert.equal(tag,'a');
@@ -22,8 +23,8 @@ function download(file){
  };
  vm.runInNewContext(source,ctx);
  ctx.downloadFile(file);
- assert.equal(revoked,'blob:local');
- return {name:clicked,blob};
+ assert.equal(revoked,clicked?'blob:local':undefined);
+ return {name:clicked,blob,warning};
 }
 
 test('HTML keeps its name and bytes, with no active HTML blob',async()=>{
@@ -36,12 +37,27 @@ test('HTML keeps its name and bytes, with no active HTML blob',async()=>{
  }
 });
 
-test('binary data and defensive fallback names',async()=>{
- const file=download({name:'压缩.zip',base64:'AP8=',mime:'application/octet-stream'});
- assert.equal(file.name,'压缩.zip');
- assert.deepEqual([...new Uint8Array(await file.blob.arrayBuffer())],[0,255]);
- assert.equal(download({name:'原文.txt',content:''}).name,'原文.txt');
- assert.equal(download({name:'draft.exe',content:'test'}).name,'draft.exe.txt');
- assert.equal(download({name:'a.bin',base64:'AAA='}).name,'a.bin');
- assert.equal(download({name:'page.html.exe',base64:'AAA='}).name,'page.html.exe.bin');
+test('keep names and bytes regardless of extension or encoding',async()=>{
+ for(const name of ['配置.ini','底座.STEP','零件.stl','原文.txt','固件.bin','图层.v1.dxf','备份.tar.gz','README','a.json5']){
+  const content='热猫\r\n';
+  const text=download({name,content});
+  assert.equal(text.name,name);
+  assert.equal(await text.blob.text(),content);
+  const binary=download({name,base64:'AP8='});
+  assert.equal(binary.name,name);
+  assert.deepEqual([...new Uint8Array(await binary.blob.arrayBuffer())],[0,255]);
+ }
+});
+
+test('ask before downloading programs, including disguised names; cancel creates no blob',()=>{
+ for(const name of ['page.html.EXE','安装.bat','更新.Ps1','脚本.py','运行.cmd. ','打开.lnk']){
+  const cancel=download({name,content:'test'},false);
+  assert.ok(cancel.warning.includes(name));
+  assert.equal(cancel.name,undefined);
+  assert.equal(cancel.blob,undefined);
+  assert.equal(download({name,base64:'AAA='},true).name,name);
+ }
+ const disguised=download({name:'报告\u202egnp.exe',content:''},true);
+ assert.equal(disguised.name,'报告gnp.exe');
+ assert.ok(disguised.warning.includes('方向控制符')&&disguised.warning.includes('命令'));
 });

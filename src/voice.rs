@@ -38,6 +38,7 @@ fn command(control: &Receiver<Control>, epoch: u64) -> Option<Control> {
 
 // Capture configuration has a separate lifetime from text and serial settings.
 pub struct Runtime {
+    model: Arc<providers::ModelClient>,
     generation: AtomicU64,
     commands: SyncSender<Control>,
     turn: session::Current,
@@ -48,12 +49,14 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn new(
+        model: Arc<providers::ModelClient>,
         commands: SyncSender<Control>,
         turn: session::Current,
         settings: db::SpeechSettings,
         stop_service: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            model,
             commands,
             turn,
             settings,
@@ -97,6 +100,29 @@ struct Clip {
     speech: Speech,
     sound: R<(Vec<i16>, u32)>,
 }
+#[derive(Default)]
+struct Retry {
+    failures: u32,
+}
+impl Retry {
+    fn delay(&mut self, ran: Duration) -> Duration {
+        if ran >= Duration::from_secs(30) {
+            self.failures = 0
+        }
+        let seconds = 2u64 << self.failures.min(4);
+        self.failures = self.failures.saturating_add(1);
+        Duration::from_secs(seconds.min(30))
+    }
+}
+#[test]
+fn failing_device_opens_back_off_then_reset() {
+    let mut r = Retry::default();
+    for secs in [2, 4, 8, 16, 30, 30] {
+        assert_eq!(r.delay(Duration::ZERO).as_secs(), secs);
+    }
+    assert_eq!(r.delay(Duration::from_secs(60)).as_secs(), 2);
+}
+
 pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> {
     let speech = a.voice.clone();
     thread::spawn(move || speech.synthesize());
@@ -104,6 +130,7 @@ pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> 
         // The USB streams belong to the microphone switch, not to a model
         // session. Some ALSA drivers block indefinitely on close/reopen.
         let mut device: Option<worker::Device> = None;
+        let mut retry = Retry::default();
         while !a.stop_service.load(SeqCst) {
             worker::reap();
             let epoch = a.voice.epoch();
@@ -111,10 +138,12 @@ pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> 
             if !cfg.as_ref().is_ok_and(notifications_enabled) {
                 a.behavior.clear();
             }
+            let started = Instant::now();
             let result = match cfg {
                 Ok(c) if c["voice"] == true => session(&a, &c, epoch, &control, &mut device),
                 _ => {
                     device.take();
+                    retry = Retry::default();
                     if let Ok(Control::Enroll(requested)) =
                         control.recv_timeout(Duration::from_secs(3))
                     {
@@ -144,7 +173,7 @@ pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> 
                     a.events.signal();
                 }
             }
-            if result.is_err() {
+            if device.as_ref().is_some_and(worker::Device::broken) {
                 device.take();
             }
             if let Ok(true) = result {
@@ -152,10 +181,16 @@ pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> 
             }
             if result.is_err() {
                 // Settings and shutdown wake the supervisor immediately.
-                if let Ok(Control::Enroll(requested)) = control.recv_timeout(Duration::from_secs(2))
-                {
-                    enroll_with(&a, requested, &mut device);
+                let delay = retry.delay(started.elapsed());
+                if !a.stop_service.load(SeqCst) && epoch == a.voice.epoch() {
+                    match control.recv_timeout(delay) {
+                        Ok(Control::Enroll(requested)) => enroll_with(&a, requested, &mut device),
+                        Ok(Control::Reload) => retry = Retry::default(),
+                        _ => (),
+                    }
                 }
+            } else {
+                retry = Retry::default()
             }
         }
     })
@@ -178,7 +213,7 @@ fn session(
     };
     audio.stop();
     audio.clear_input();
-    if result.is_ok() {
+    if !audio.broken() {
         audio.flush()?;
     }
     result
@@ -580,9 +615,7 @@ fn run(
                 rev = a.stop_voice();
                 audio.stop();
                 let latest = a.db().setting()?;
-                if busy
-                    || field(&latest, "tts_key").trim().is_empty()
-                    || field(&latest, "chat_key").trim().is_empty()
+                if busy || field(&latest, "tts_key").trim().is_empty() || !db::model_ready(&latest)
                 {
                     chime(audio)?;
                     cue = true;

@@ -1,4 +1,6 @@
 use super::*;
+mod routing;
+pub use routing::Route;
 use std::io::{BufRead, BufReader, Read};
 pub fn field<'a>(v: &'a V, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
@@ -71,6 +73,7 @@ pub fn synth_with_timeout(cfg: &V, s: &str, timeout: Duration) -> R<(Vec<i16>, u
 }
 #[derive(Default)]
 pub struct Reply {
+    saw_reasoning: bool,
     pub text: String,
     pub tools: Vec<V>,
 }
@@ -119,10 +122,18 @@ fn read_events(reader: impl Read, mut token: impl FnMut(&str) -> R<()>) -> R<Rep
             }
         })?;
         if v.get("error").is_some() {
+            if reply.text.is_empty()
+                && reply.tools.is_empty()
+                && !reply.saw_reasoning
+                && routing::billing(&v)
+            {
+                return Err(routing::Balance.into());
+            }
             return Err("模型服务中途返回错误".into());
         }
         let choice = &v["choices"][0];
         let d = &choice["delta"];
+        reply.saw_reasoning |= !field(d, "reasoning_content").is_empty();
         let t = field(d, "content");
         if !t.is_empty() {
             token(t)?;
@@ -194,24 +205,6 @@ fn incomplete_stream_cannot_dispatch_partial_calls() {
         .to_string()
         .contains("过多"));
 }
-fn chat_body(cfg: &V, msg: &[V], tools: &[V]) -> V {
-    let mut body = json!({"model":cfg["model"],"messages":msg,"stream":true});
-    if !tools.is_empty() {
-        body["tools"] = V::Array(tools.to_vec())
-    }
-    body
-}
-pub fn chat_with_timeout(
-    cfg: &V,
-    msg: &[V],
-    tools: &[V],
-    token: impl FnMut(&str) -> R<()>,
-    timeout: Duration,
-) -> R<Reply> {
-    let body = chat_body(cfg, msg, tools);
-    let r = check(post(cfg, "chat")?.timeout(timeout).send_json(body))?;
-    read_events(r.into_reader(), token)
-}
 #[test]
 fn stream_fragments() -> R<()> {
     let mut data = String::new();
@@ -257,7 +250,11 @@ fn long_stream_preserves_a_small_file_across_the_old_cutoff() -> R<()> {
 // foreground turn. Detached responses have no path to the executor.
 #[derive(Default)]
 pub struct ModelClient {
+    routing: Mutex<routing::State>,
     pending: Arc<AtomicUsize>,
+    retries: AtomicU64,
+    failures: AtomicU64,
+    completed: AtomicU64,
 }
 struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit {
@@ -267,31 +264,49 @@ impl Drop for Permit {
 }
 enum Part {
     Token(String),
+    Transient,
     End(R<Reply>),
 }
+fn transient(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Status(502..=504, _) => true,
+        ureq::Error::Transport(t) => matches!(
+            t.kind(),
+            ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
+        ),
+        _ => false,
+    }
+}
 impl ModelClient {
-    pub fn stream(
+    pub fn health(&self) -> V {
+        json!({"routing":self.routing.lock().unwrap().health(),"pending":self.pending.load(SeqCst),"retries":self.retries.load(SeqCst),
+               "failures":self.failures.load(SeqCst),"completed":self.completed.load(SeqCst)})
+    }
+    fn start(
         &self,
-        cfg: &V,
+        route: &Route<'_>,
         msg: &[V],
         tools: &[V],
-        mut token: impl FnMut(&str) -> R<()>,
         timeout: Duration,
-        current: impl Fn() -> bool,
-    ) -> R<Reply> {
+        can_retry: bool,
+    ) -> R<mpsc::Receiver<Part>> {
         self.pending
             .try_update(SeqCst, SeqCst, |n| (n < 8).then_some(n + 1))
             .map_err(|_| "等待网络结束的请求过多，请稍后再试")?;
         let permit = Permit(self.pending.clone());
         let (send, recv) = mpsc::sync_channel(32);
-        let request = post(cfg, "chat")?.timeout(timeout);
-        let body = chat_body(cfg, msg, tools);
-        let start = std::time::Instant::now();
+        let (request, body) = route.build(self, msg, tools)?;
+        let request = request.timeout(timeout);
         thread::Builder::new()
             .name("model-http".into())
             .spawn(move || {
                 let _permit = permit;
-                let result = check(request.send_json(body)).and_then(|r| {
+                let response = request.send_json(body);
+                if can_retry && response.as_ref().is_err_and(transient) {
+                    let _ = send.send(Part::Transient);
+                    return;
+                }
+                let result = routing::checked(response).and_then(|r| {
                     read_events(r.into_reader(), |s| {
                         send.send(Part::Token(s.to_owned()))
                             .map_err(|_| "请求已取消".into())
@@ -299,21 +314,89 @@ impl ModelClient {
                 });
                 let _ = send.send(Part::End(result));
             })?;
-        loop {
-            let left = timeout.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                return Err("模型连接中断或超时，未收到完整回复".into());
+        Ok(recv)
+    }
+    pub fn stream(
+        &self,
+        route: &mut Route<'_>,
+        msg: &[V],
+        tools: &[V],
+        mut token: impl FnMut(&str) -> R<()>,
+        timeout: Duration,
+        current: impl Fn() -> bool,
+    ) -> R<Reply> {
+        let start = std::time::Instant::now();
+        let left = || timeout.saturating_sub(start.elapsed());
+        let after_tools = msg.iter().any(|m| m["role"] == "tool");
+        // Retry a failed handshake only. Never replay a tool result, a
+        // partially streamed reply, an auth/quota error or an expired turn.
+        let can_retry = msg.last().is_some_and(|m| m["role"] == "user") && !after_tools;
+        if !current() {
+            return Err("已取消".into());
+        }
+        let mut recv = self.start(route, msg, tools, timeout, can_retry)?;
+        let mut poll = std::time::Instant::now();
+        let result = loop {
+            let remaining = left();
+            if remaining.is_zero() {
+                break Err("模型连接中断或超时，未收到完整回复".into());
             }
-            match recv.recv_timeout(left.min(Duration::from_millis(80))) {
-                Ok(Part::Token(s)) => token(&s)?,
-                Ok(Part::End(r)) => return r,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("模型请求线程已停止".into())
+            if poll.elapsed() >= Duration::from_millis(80) {
+                if !current() {
+                    return Err("已取消".into());
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) if !current() => return Err("已取消".into()),
+                poll = std::time::Instant::now();
+            }
+            match recv.recv_timeout(remaining.min(Duration::from_millis(80))) {
+                Ok(Part::Token(s)) => token(&s)?,
+                Ok(Part::Transient) => {
+                    if left() <= Duration::from_millis(400) {
+                        break Err("模型暂不可用，请稍后再试".into());
+                    }
+                    for _ in 0..5 {
+                        thread::sleep(Duration::from_millis(60));
+                        if !current() {
+                            return Err("已取消".into());
+                        }
+                    }
+                    let budget = left();
+                    if budget.is_zero() {
+                        break Err("模型连接超时".into());
+                    }
+                    recv = self.start(route, msg, tools, budget, false)?;
+                    self.retries.fetch_add(1, SeqCst);
+                }
+                Ok(Part::End(Err(e))) if e.is::<routing::Balance>() => {
+                    if !current() {
+                        return Err("已取消".into());
+                    }
+                    if let Err(err) = route.switch(self, after_tools) {
+                        break Err(err);
+                    }
+                    let budget = left();
+                    if budget.is_zero() {
+                        break Err("模型连接超时".into());
+                    }
+                    recv = self.start(route, msg, tools, budget, false)?;
+                }
+                Ok(Part::End(Ok(r))) if route.summary_only && !r.tools.is_empty() => {
+                    break Err("切换后的模型只允许汇总，未重复执行工具".into())
+                }
+                Ok(Part::End(r)) => break r,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err("模型请求线程已停止".into()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
+        };
+        if !current() {
+            return Err("已取消".into());
         }
+        if result.is_ok() {
+            route.success(self);
+            self.completed.fetch_add(1, SeqCst);
+        } else {
+            self.failures.fetch_add(1, SeqCst);
+        }
+        result
     }
 }
 
@@ -323,7 +406,7 @@ fn stalled_provider_has_a_deadline_and_releases_permit() -> R<()> {
     let cfg = json!({"chat_url":format!("http://{}",server.server_addr()),"chat_key":"fixture"});
     let client = ModelClient::default();
     let result = client.stream(
-        &cfg,
+        &mut client.route(&cfg, ""),
         &[],
         &[],
         |_| Ok(()),

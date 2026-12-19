@@ -77,9 +77,16 @@ function renderGoals(goals,jobs){
   entry.append(elem('strong',g.title),elem('small',g.state+(g.state==='进行中'?' · '+new Date(g.due*1000).toLocaleString():'')));
   if(g.job)entry.append(elem('small','关联任务 · '+g.job+' · '+g.status));
   if(g.suggestion)entry.append(elem('p',g.suggestion,'jobText'));
-  entry.append(elem('p','下一步 · '+g.next,'jobText'));
+  const steps=g.steps||[g.next],done=g.progress||0;
+  if(steps.length>1){
+   entry.append(elem('small','已完成 '+done+' / '+steps.length+' 步'));
+   const plan=elem('ol','');
+   steps.forEach((s,i)=>plan.append(elem('li',(i<done?'已完成 · ':i===done?'当前 · ':'')+s,i===done?'jobActive':'')));
+   entry.append(plan);
+  }else entry.append(elem('p',(g.state==='已完成'?'已完成 · ':'下一步 · ')+g.next,'jobText'));
+  if(g.deferred>0&&g.state!=='已完成')entry.append(elem('small','当前步骤已推迟 '+g.deferred+' 次'));
   const actions=elem('div','','row jobActions'),change=action=>act('goal_action',{id:g.id,rev:g.rev,action});
-  if(g.state!=='已完成')actions.append(btn('完成',()=>change('done')),btn('一天后跟进',()=>change('day')),btn('一周后跟进',()=>change('week')));
+  if(g.state!=='已完成')actions.append(done+1<steps.length?btn('完成当前步骤',()=>change('advance')):btn('完成',()=>change('done')),btn('一天后跟进',()=>change('day')),btn('一周后跟进',()=>change('week')));
   actions.append(btn('删除',()=>{if(confirm('删除目标「'+g.title+'」？关联任务会保留。'))change('delete')}));
   entry.append(actions);
   list.append(entry);

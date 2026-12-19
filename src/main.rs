@@ -73,7 +73,8 @@ struct App {
     board: Arc<board::Manager>,
     capabilities: Arc<system::capabilities::Registry>,
     controls: tools::devices::Controls,
-    model: providers::ModelClient,
+    started: std::time::Instant,
+    model: Arc<providers::ModelClient>,
     inflight: AtomicUsize,
     stop_service: Arc<AtomicBool>,
 }
@@ -84,7 +85,9 @@ impl App {
         let sessions = session::Manager::default();
         let store = Arc::new(Mutex::new(store));
         let stop_service = Arc::new(AtomicBool::new(false));
+        let model = Arc::new(providers::ModelClient::default());
         let voice = Arc::new(voice::Runtime::new(
+            model.clone(),
             audio,
             sessions.observe(),
             db::SpeechSettings::new(store.clone()),
@@ -104,7 +107,8 @@ impl App {
             board: Default::default(),
             capabilities: Default::default(),
             controls: Default::default(),
-            model: Default::default(),
+            started: std::time::Instant::now(),
+            model,
             inflight: Default::default(),
             stop_service,
         }
@@ -273,7 +277,7 @@ fn main() -> R<()> {
     a.voice.wake(&a.live);
     board.thread().unpark();
     // Bound service shutdown even if opening or closing PCM is stuck.
-    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    let deadline = std::time::Instant::now() + Duration::from_millis(3000);
     while !capture.is_finished() && std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
