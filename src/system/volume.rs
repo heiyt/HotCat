@@ -98,7 +98,8 @@ fn playback_index(path: &str) -> Option<u32> {
 
 fn active_card() -> R<Option<String>> {
     let mut card = None;
-    for fd in fs::read_dir("/proc/self/fd")? {
+    let pid = crate::voice::worker::pid().unwrap_or_else(std::process::id);
+    for fd in fs::read_dir(format!("/proc/{pid}/fd"))? {
         let Ok(path) = fs::read_link(fd?.path()) else {
             continue;
         };
@@ -108,6 +109,9 @@ fn active_card() -> R<Option<String>> {
         if card.replace(index).is_some_and(|old| old != index) {
             return Err("检测到多个播放设备，无法确定目标声卡".into());
         }
+    }
+    if pid != crate::voice::worker::pid().unwrap_or_else(std::process::id) {
+        return Err("音频设备已重连，请重新确认".into());
     }
     // Use the stable ALSA ID so unplugging USB cannot redirect a later write by index.
     card.map(|i| {
@@ -224,3 +228,12 @@ pub(super) fn apply(action: Action) -> R<String> {
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn probe() -> R<String> {
+    let route = Output::select()?;
+    Ok(match route {
+        Output::PipeWire => "PipeWire".into(),
+        Output::Pulse => "PulseAudio".into(),
+        Output::Alsa { control, .. } => format!("ALSA {control}"),
+    })
+}

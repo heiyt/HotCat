@@ -13,7 +13,8 @@ mod greeting;
 mod network;
 mod output;
 mod phase;
-pub(crate) use output::{notifications_enabled, SpeechQueue};
+pub(crate) mod worker;
+use crate::behavior::{self, notifications_enabled, Frame, Playback};
 pub use phase::Phase;
 pub(crate) mod realtime;
 struct Cat;
@@ -23,9 +24,68 @@ impl voice_core::Profile for Cat {
     const SPEAKER_WAV: &'static str = "HOTCAT_SPEAKER_WAV";
 }
 pub enum Control {
-    Call,
-    Hang,
-    Enroll,
+    Call(u64),
+    Hang(u64),
+    Enroll(u64),
+    Reload,
+}
+fn command(control: &Receiver<Control>, epoch: u64) -> Option<Control> {
+    control.try_iter().find(|cmd| match cmd {
+        Control::Reload => false,
+        Control::Call(id) | Control::Hang(id) | Control::Enroll(id) => *id == epoch,
+    })
+}
+
+// Capture configuration has a separate lifetime from text and serial settings.
+pub struct Runtime {
+    generation: AtomicU64,
+    commands: SyncSender<Control>,
+    turn: session::Current,
+    settings: db::SpeechSettings,
+    stop_service: Arc<AtomicBool>,
+    tts: output::SpeechQueue,
+    unsaid: AtomicUsize,
+}
+impl Runtime {
+    pub fn new(
+        commands: SyncSender<Control>,
+        turn: session::Current,
+        settings: db::SpeechSettings,
+        stop_service: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            commands,
+            turn,
+            settings,
+            stop_service,
+            generation: AtomicU64::new(1),
+            tts: Default::default(),
+            unsaid: Default::default(),
+        }
+    }
+    pub fn epoch(&self) -> u64 {
+        self.generation.load(SeqCst)
+    }
+    pub fn pending(&self) -> usize {
+        self.unsaid.load(SeqCst)
+    }
+    pub fn send(&self, command: fn(u64) -> Control) -> R<()> {
+        self.commands
+            .try_send(command(self.epoch()))
+            .map_err(|_| "音频服务暂不可用".into())
+    }
+    pub fn wake(&self, live: &Mutex<Live>) {
+        // A full queue already wakes capture. The generation is authoritative.
+        if let Err(mpsc::TrySendError::Disconnected(_)) = self.commands.try_send(Control::Reload) {
+            live.lock()
+                .unwrap()
+                .reduce(Event::AudioReset("音频服务未运行".into()));
+        }
+    }
+    pub fn reload(&self, live: &Mutex<Live>) {
+        self.generation.fetch_add(1, SeqCst);
+        self.wake(live);
+    }
 }
 struct Speech {
     pub rev: u64,
@@ -37,85 +97,134 @@ struct Clip {
     speech: Speech,
     sound: R<(Vec<i16>, u32)>,
 }
-pub fn spawn(a: Arc<App>, control: Receiver<Control>) {
-    let t = a.clone();
-    thread::spawn(move || t.tts.synthesize(&t));
+pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> {
+    let speech = a.voice.clone();
+    thread::spawn(move || speech.synthesize());
     thread::spawn(move || {
+        // The USB streams belong to the microphone switch, not to a model
+        // session. Some ALSA drivers block indefinitely on close/reopen.
+        let mut device: Option<worker::Device> = None;
         while !a.stop_service.load(SeqCst) {
-            let epoch = a.settings.load(SeqCst);
+            worker::reap();
+            let epoch = a.voice.epoch();
             let cfg = a.db().setting();
             if !cfg.as_ref().is_ok_and(notifications_enabled) {
-                a.tts.clear_notices();
+                a.behavior.clear();
             }
             let result = match cfg {
-                Ok(c) if c["voice"] == true && c["engine"] == "seeduplex" => {
-                    realtime::run(&a, &c, epoch, &control)
-                }
-                Ok(c) if c["voice"] == true => run(&a, &c, epoch, &control),
+                Ok(c) if c["voice"] == true => session(&a, &c, epoch, &control, &mut device),
                 _ => {
-                    if matches!(
-                        control.recv_timeout(Duration::from_millis(120)),
-                        Ok(Control::Enroll)
-                    ) {
-                        enroll(&a, epoch)
+                    device.take();
+                    if let Ok(Control::Enroll(requested)) =
+                        control.recv_timeout(Duration::from_secs(3))
+                    {
+                        enroll_with(&a, requested, &mut device)
                     }
                     continue;
                 }
             };
             {
                 let _guard = a.dispatch.lock().unwrap();
-                if result.is_err() && a.live.lock().unwrap().who != "本机" {
-                    a.stop();
+                // A failed open did not own a conversation. Repeated driver
+                // checks must not cancel other work or invalidate UI snapshots.
+                if device.is_some() {
+                    if result.is_err() {
+                        a.stop_voice();
+                    }
+                    a.sessions.clear_guest();
                 }
-                a.guest.lock().unwrap().clear();
                 let mut l = a.live.lock().unwrap();
-                l.ready = false;
-                l.active = false;
-                l.phase = None;
-                l.speaking = false;
-                l.mouth = 0;
-                l.emotion = "neutral".into();
-                l.audio_error = result
+                let error = result
                     .as_ref()
                     .err()
                     .map(|e| e.to_string())
                     .unwrap_or_default();
-            }
-            if let Ok(true) = result {
-                enroll(&a, epoch)
+                if device.is_some() || l.audio_error != error {
+                    l.reduce(Event::AudioReset(error));
+                    a.events.signal();
+                }
             }
             if result.is_err() {
-                thread::sleep(Duration::from_secs(2))
+                device.take();
+            }
+            if let Ok(true) = result {
+                enroll_with(&a, epoch, &mut device)
+            }
+            if result.is_err() {
+                // Settings and shutdown wake the supervisor immediately.
+                if let Ok(Control::Enroll(requested)) = control.recv_timeout(Duration::from_secs(2))
+                {
+                    enroll_with(&a, requested, &mut device);
+                }
             }
         }
-    });
+    })
 }
+fn session(
+    a: &Arc<App>,
+    c: &V,
+    epoch: u64,
+    control: &Receiver<Control>,
+    device: &mut Option<worker::Device>,
+) -> R<bool> {
+    let audio = match device {
+        Some(audio) => audio,
+        None => device.insert(worker::Device::open()?),
+    };
+    let result = if c["engine"] == "seeduplex" {
+        realtime::run(a, c, epoch, control, audio)
+    } else {
+        run(a, c, epoch, control, audio)
+    };
+    audio.stop();
+    audio.clear_input();
+    if result.is_ok() {
+        audio.flush()?;
+    }
+    result
+}
+#[cfg(test)]
 fn enroll(a: &App, epoch: u64) {
+    enroll_with(a, epoch, &mut None)
+}
+fn enroll_with(a: &App, epoch: u64, device: &mut Option<worker::Device>) {
     {
-        let mut l = a.live.lock().unwrap();
-        l.enrolling = true;
-        l.error.clear();
-        l.notice = "请连续说话 4 秒".into();
+        let _guard = a.dispatch.lock().unwrap();
+        if a.voice.epoch() != epoch || a.stop_service.load(SeqCst) {
+            return;
+        }
+        a.emit(Event::EnrollmentStarted);
     }
     let r = (|| -> R<()> {
-        let p = voice_core::speaker::enroll::<Cat>(|| {
-            a.stop_service.load(SeqCst) || a.settings.load(SeqCst) != epoch
-        })?;
-        let d = a.db();
-        let mut cfg = d.setting()?;
-        cfg["print"] = json!(p);
-        cfg["identity"] = json!("identify");
-        d.save(&cfg)?;
-        a.settings.fetch_add(1, SeqCst);
-        Ok(())
+        let audio = match device {
+            Some(audio) => audio,
+            None => device.insert(worker::Device::open()?),
+        };
+        audio.clear_input();
+        let p = voice_core::speaker::enroll_with(
+            || audio.read().map_err(|e| e.to_string()),
+            || a.stop_service.load(SeqCst) || a.voice.epoch() != epoch,
+        )?;
+        save_enrollment(a, epoch, p)
     })();
-    let mut l = a.live.lock().unwrap();
-    l.enrolling = false;
-    l.notice.clear();
-    match r {
-        Ok(_) => l.notice = "声纹已保存，已启用身份判断".into(),
-        Err(e) => l.error = e.to_string(),
+    a.emit(Event::EnrollmentFinished(r.err().map(|e| e.to_string())));
+}
+
+fn save_enrollment(a: &App, epoch: u64, profile: Vec<f32>) -> R<()> {
+    // Extraction may complete after the user cleared the print or changed modes.
+    let _guard = a.dispatch.lock().unwrap();
+    if a.voice.epoch() != epoch || a.stop_service.load(SeqCst) {
+        return Err("设置已变更或服务已停止，本次声纹未保存".into());
     }
+    let d = a.db();
+    let mut cfg = d.setting()?;
+    cfg["print"] = json!(profile);
+    cfg["identity"] = json!("identify");
+    d.save(&cfg)?;
+    drop(d);
+    a.access.revoke(false, false, true);
+    a.invalidate_capture();
+    Ok(())
 }
 
 fn resolve() -> voice_core::Result<Vec<std::net::SocketAddr>> {
@@ -336,7 +445,7 @@ impl WakeGuard {
     }
 }
 
-fn chime(audio: &mut Audio<Cat>) -> R<()> {
+fn chime(audio: &mut worker::Device) -> R<()> {
     let beep: Vec<i16> = (0..1600)
         .map(|i| ((i as f32 * 0.27).sin() * 1200.) as i16)
         .collect();
@@ -344,8 +453,13 @@ fn chime(audio: &mut Audio<Cat>) -> R<()> {
     Ok(())
 }
 
-fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> {
-    let mut audio = Audio::<Cat>::open_filtered(None)?;
+fn run(
+    a: &Arc<App>,
+    c: &V,
+    epoch: u64,
+    control: &Receiver<Control>,
+    audio: &mut worker::Device,
+) -> R<bool> {
     let mut wake = Wake::new(field(c, "wake")).map_err(|e| e.to_string())?;
     let mut detector = Detector::new(None)?;
     let net = matcher(c)?;
@@ -361,16 +475,15 @@ fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> 
     let mut stream = None;
     let mut sample = vec![];
     let mut asr = Recognizer::new(c.clone(), net);
-    let mut chat_epoch = a.chat_epoch.load(SeqCst);
+    let mut chat_epoch = a.sessions.epoch();
     let mut discard_segment = false;
     let mut active = false;
     let mut wake_guard = WakeGuard::default();
-    let greetings = greeting::Greetings::new(a.clone(), c.clone());
+    let greetings = greeting::Greetings::new(a.voice.clone());
     let mut last = Instant::now();
-    let mut rev = a.rev.load(SeqCst);
-    let mut paused: Option<VecDeque<i16>> = None;
+    let mut rev = a.sessions.current();
+    let mut paused = false;
 
-    let mut ready = false;
     let mut cue = false;
     let mut mood = "neutral".to_owned();
     let mut strength = 0;
@@ -378,19 +491,17 @@ fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> 
     let pause = c["pause"].as_u64().unwrap_or(600) as usize / 20;
     let mut joined = String::new();
     let mut role = None;
-    'frames: while !a.stop_service.load(SeqCst) && a.settings.load(SeqCst) == epoch {
+    audio.clear_input();
+    'frames: while !a.stop_service.load(SeqCst) && a.voice.epoch() == epoch {
         let Some(frame) = audio.read()? else {
             thread::sleep(Duration::from_millis(4));
             continue;
         };
-        if !ready {
-            let mut l = a.live.lock().unwrap();
-            l.ready = true;
-            l.audio_error.clear();
-            ready = true;
+        if a.voice.epoch() != epoch {
+            break;
         }
-        let current = a.chat_epoch.load(SeqCst);
-        let current_rev = a.rev.load(SeqCst);
+        let current = a.sessions.epoch();
+        let current_rev = a.sessions.current();
         if current != chat_epoch || current_rev != rev {
             // A web stop or a new text turn also invalidates this capture, even
             // when the chat did not change. Don't reuse a partial utterance.
@@ -406,29 +517,35 @@ fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> 
             sample.clear();
             joined.clear();
             role = None;
-            paused = None;
+            paused = false;
         }
-        let cmd = control.try_recv().ok();
+        let cmd = command(control, epoch);
         let playing = audio.playing();
-        let busy = a.live.lock().unwrap().busy;
+        let busy = a.sessions.busy();
         let timed_out = active
             && !playing
             && !busy
             && asr.pending == 0
             && !seg.speaking()
-            && a.unsaid.load(SeqCst) == 0
+            && a.voice.pending() == 0
             && last.elapsed() >= idle;
-        if matches!(cmd, Some(Control::Enroll)) {
+        if matches!(cmd, Some(Control::Enroll(requested)) if requested == epoch) {
             let _guard = a.dispatch.lock().unwrap();
-            a.stop();
+            if a.voice.epoch() != epoch {
+                break;
+            }
+            a.stop_voice();
             return Ok(true);
         }
-        if timed_out || matches!(cmd, Some(Control::Hang)) {
+        if timed_out || matches!(cmd, Some(Control::Hang(_))) {
             let _guard = a.dispatch.lock().unwrap();
-            if timed_out && !matches!(cmd, Some(Control::Hang)) && a.rev.load(SeqCst) != rev {
+            if epoch != a.voice.epoch() {
+                break;
+            }
+            if timed_out && !matches!(cmd, Some(Control::Hang(_))) && a.sessions.current() != rev {
                 continue;
             }
-            a.guest.lock().unwrap().clear();
+            a.sessions.clear_guest();
             active = false;
             wake_guard.after_hangup(&mut wake);
             discard_segment = false;
@@ -438,43 +555,48 @@ fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> 
             seg = segment();
             joined.clear();
             sample.clear();
-            rev = a.stop();
+            rev = a.stop_voice();
             audio.stop();
-            paused = None;
+            paused = false;
         } else if !active
-            && (matches!(cmd, Some(Control::Call))
+            && (matches!(cmd, Some(Control::Call(_)))
                 || (wake_guard.listen(playing) && wake.feed(&frame).map_err(|e| e.to_string())?))
         {
             let _guard = a.dispatch.lock().unwrap();
-            a.guest.lock().unwrap().clear();
-            {
-                let mut live = a.live.lock().unwrap();
-                live.who.clear();
-                live.error.clear();
+            if epoch != a.voice.epoch() {
+                break;
+            }
+            a.sessions.clear_guest();
+            if a.sessions.label_if_idle("") {
+                a.emit(Event::ClearError);
             }
             active = true;
             asr.reset();
             last = Instant::now();
             if !terminal::host::summary(a).is_null() {
-                rev = a.rev.load(SeqCst);
+                rev = a.sessions.current();
                 terminal::host::announce(a, rev);
             } else {
-                rev = a.stop();
+                rev = a.stop_voice();
                 audio.stop();
-                if field(c, "tts_key").trim().is_empty() || field(c, "chat_key").trim().is_empty() {
-                    chime(&mut audio)?;
+                let latest = a.db().setting()?;
+                if busy
+                    || field(&latest, "tts_key").trim().is_empty()
+                    || field(&latest, "chat_key").trim().is_empty()
+                {
+                    chime(audio)?;
                     cue = true;
-                } else {
-                    greetings.start(a, rev);
+                } else if let Err(e) = greetings.start(rev) {
+                    a.error(e);
                 }
             }
         }
-        if a.rev.load(SeqCst) != rev {
+        if a.sessions.current() != rev {
             continue;
         }
         if active {
             let voiced = detector.voiced(&frame, playing)?;
-            if voiced || playing || asr.pending > 0 || busy || a.unsaid.load(SeqCst) > 0 {
+            if voiced || playing || asr.pending > 0 || busy || a.voice.pending() > 0 {
                 last = Instant::now()
             }
             let change = seg.update(&frame, voiced, pause);
@@ -486,8 +608,9 @@ fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> 
                 continue;
             }
             if matches!(change, Change::Start) {
-                if paused.is_none() {
-                    paused = Some(audio.pause_reply())
+                if !paused {
+                    audio.pause_reply();
+                    paused = true;
                 }
                 sample.clear();
                 if streaming {
@@ -517,19 +640,19 @@ fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> 
             // Host approval and speaker changes must see the same turn as the
             // recording. A newer turn may have arrived since this frame began.
             let _guard = a.dispatch.lock().unwrap();
-            if a.rev.load(SeqCst) != rev || a.chat_epoch.load(SeqCst) != chat_epoch {
+            if a.sessions.current() != rev || a.sessions.epoch() != chat_epoch {
                 continue 'frames;
             }
             match res {
                 Ok((who, text)) if !text.trim().is_empty() => {
                     if terminal::host::voice(a, who, &text) {
                         joined.clear();
-                        paused = None;
+                        paused = false;
                         audio.stop();
                         continue;
                     }
                     if role != Some(who) {
-                        a.guest.lock().unwrap().reset_context();
+                        a.sessions.reset_guest_context();
                         joined.clear()
                     }
                     role = Some(who);
@@ -541,10 +664,10 @@ fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> 
         }
         if asr.pending == 0 && !seg.speaking() && !seg.candidate() {
             if !joined.is_empty() {
-                paused = None;
+                paused = false;
                 audio.stop();
                 let submitted =
-                    dialog::submit_voice(a, &joined, role.unwrap_or(Who::Unknown), chat_epoch, rev);
+                    dialog::submit_voice(a, &joined, role.unwrap_or(Who::Guest), chat_epoch, rev);
                 joined.clear();
                 // Adopt only our own turn. Reloading here could accidentally
                 // adopt a concurrent text request and keep the old capture.
@@ -553,26 +676,30 @@ fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> 
                     Ok(next) => rev = next,
                     Err(e) => a.error(e),
                 }
-            } else if let Some(saved) = paused.take() {
-                audio.resume_reply(saved);
+            } else if paused {
+                audio.resume_reply();
+                paused = false;
             }
         }
-        if !audio.playing() && paused.is_none() && !seg.speaking() && asr.pending == 0 {
-            if !active && !busy && notifications_enabled(c) {
-                a.tts.standby(a, rev);
+        if !audio.playing() && !paused && !seg.speaking() && asr.pending == 0 {
+            if !active && !busy {
+                a.voice.standby(a, rev);
             }
-            let next = a.tts.take(a).or_else(|| {
+            let next = a.voice.take().or_else(|| {
                 if active && !seg.candidate() {
-                    greetings.take(a)
+                    greetings.take(&a.voice).unwrap_or_else(|e| {
+                        a.error(e);
+                        None
+                    })
                 } else {
                     None
                 }
             });
             if let Some(clip) = next {
-                if clip.speech.rev == a.rev.load(SeqCst) {
+                if clip.speech.rev == a.sessions.current() {
                     last = Instant::now();
                     if clip.speech.text.is_empty() {
-                        a.guest.lock().unwrap().clear();
+                        a.sessions.clear_guest();
                         role = None;
                         seg = segment();
                         active = false;
@@ -592,27 +719,28 @@ fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> 
                 }
             }
         }
-        let mut l = a.live.lock().unwrap();
-        l.active = active;
-        cue &= audio.playing();
-        l.speaking = !cue && audio.playing();
-        l.phase = active.then(|| {
+        let (busy, typed) = a.sessions.activity();
+        let playing = audio.playing();
+        cue &= playing;
+        let speaking = !cue && playing;
+        let phase = active.then(|| {
             Phase::classic(
                 seg.speaking(),
                 asr.pending > 0 || !joined.is_empty(),
-                l.who != Who::Admin.label() && (l.busy || a.unsaid.load(SeqCst) > 0),
-                l.speaking,
+                !typed && (busy || a.voice.pending() > 0),
+                speaking,
             )
         });
-        l.mouth = if l.speaking { audio.level() } else { 0 };
-        l.emotion = if l.speaking {
-            mood.clone()
-        } else if l.busy {
-            "thinking".into()
-        } else {
-            "neutral".into()
+        let frame = Frame {
+            phase,
+            thinking: busy,
+            playback: speaking.then(|| Playback {
+                mood: &mood,
+                mouth: audio.level(),
+                strength,
+            }),
         };
-        l.strength = if l.speaking { strength } else { 0 };
+        a.behavior.publish(frame, || a.voice.epoch() == epoch);
     }
     Ok(false)
 }

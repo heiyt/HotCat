@@ -4,12 +4,57 @@ use serde_json::{json, Value as V};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod artifacts;
+mod context;
+mod documents;
+pub use context::{excerpts, Questions};
+pub const RECENT_MESSAGES: i64 = 24;
+mod goals;
+mod inbox;
 mod jobs;
 mod memory;
 pub use artifacts::AttachmentNotice;
+pub use memory::MemorySnapshot;
 mod plans;
 mod triggers;
 pub use plans::{Plan, Work};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobOutcome {
+    Complete,
+    Partial,
+    Failed,
+    Unverified,
+}
+impl JobOutcome {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "完成",
+            Self::Partial => "部分完成",
+            Self::Unverified => "待核实",
+            Self::Failed => "失败",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolState {
+    Complete,
+    Pending,
+    Failed,
+    Skipped,
+    Unverified,
+}
+impl ToolState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "完成",
+            Self::Pending => "待确认",
+            Self::Failed => "失败",
+            Self::Skipped => "已跳过",
+            Self::Unverified => "待核实",
+        }
+    }
+}
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -18,14 +63,63 @@ pub fn now() -> i64 {
         .as_secs() as i64
 }
 pub struct Store(pub Connection);
+
+// Read-only access for the wake greeting and the synthesis worker. Keep the
+// same SQLite connection but never expose it or unrelated settings to either request.
+pub struct SpeechSettings(Arc<Mutex<Store>>);
+impl SpeechSettings {
+    pub fn new(store: Arc<Mutex<Store>>) -> Self {
+        Self(store)
+    }
+    fn select(&self, keys: &[&str]) -> R<V> {
+        let mut cfg = self.0.lock().unwrap().setting()?;
+        cfg.as_object_mut()
+            .ok_or("设置损坏")?
+            .retain(|key, _| keys.contains(&key.as_str()));
+        Ok(cfg)
+    }
+    pub fn greeting(&self) -> R<V> {
+        self.select(&["name", "chat_key", "chat_url", "model"])
+    }
+    pub fn synthesis(&self) -> R<V> {
+        self.select(&["tts_key", "tts_url", "tts_model", "speaker"])
+    }
+}
+
+#[test]
+fn speech_settings_are_fresh_and_scoped() -> R<()> {
+    let d = Arc::new(Mutex::new(Store::open(":memory:".as_ref())?));
+    let settings = SpeechSettings::new(d.clone());
+    let before = settings.synthesis()?;
+    d.lock().unwrap().patch(&json!({"speaker":"fixture-next","persona":"fixture","chat_key":"fixture","tts_key":"fixture"}))?;
+    let chat = settings.greeting()?;
+    let speech = settings.synthesis()?;
+    assert_ne!(before["speaker"], speech["speaker"]);
+    assert_eq!(speech["speaker"], "fixture-next");
+    assert_eq!(chat["chat_key"], "fixture");
+    assert_eq!(speech["tts_key"], "fixture");
+    assert!(chat.get("tts_key").is_none() && speech.get("chat_key").is_none());
+    for cfg in [chat, speech] {
+        assert_eq!(cfg.as_object().unwrap().len(), 4);
+        assert!(cfg.get("persona").is_none() && cfg.get("print").is_none());
+    }
+    Ok(())
+}
 pub fn defaults() -> V {
-    json!({
+    let mut cfg = json!({
 "name":"热猫","wake":"你好热猫","voice":false,"identity":"open","save_guest_voice":true,"idle":30,"pause":600,
 "model":"deepseek-chat","chat_url":"https://api.deepseek.com/chat/completions","chat_key":"",
 "engine":"classic","seed_key":"","seed_voice":voice::realtime::VOICES[0].0,
 "asr":"doubao","asr_url":"https://api.siliconflow.cn/v1/audio/transcriptions","asr_model":"FunAudioLLM/SenseVoiceSmall","asr_key":"",
 "tts_url":"https://api.siliconflow.cn/v1/audio/speech","tts_model":"FunAudioLLM/CosyVoice2-0.5B","speaker":"FunAudioLLM/CosyVoice2-0.5B:alex","tts_key":"",
-"persona":"你是一只机灵、温柔的桌面猫。用自然简洁的中文交流。","turn_steps":6,"auto_memory":true,"tools":true,"terminal":false,"scripts":false,"script_mode":"review","host_review":false,"edit":false,"files":false,"voice_create":false,"voice_read":false,"web":false,"guest_search":false,"volume":false,"notify":true,"serial":"","search_url":"","print":[]})
+"persona":"你是一只机灵、温柔的桌面猫。用自然简洁的中文交流。","turn_steps":6,"auto_memory":true,"tools":true,"terminal":false,"scripts":false,"script_mode":"review","host_review":false,"edit":false,"files":false,"voice_create":false,"voice_read":false,"web":false,"guest_search":false,"volume":false,"notify":true,"serial":"","search_url":"","print":[]});
+    cfg["proactive"] = json!(false);
+    cfg["mcp"] = json!(false);
+    cfg["reply_style"] = json!("natural");
+    cfg["tone_continuity"] = json!(true);
+    cfg["quiet_start"] = json!(0);
+    cfg["quiet_end"] = json!(0);
+    cfg
 }
 
 pub fn public(mut cfg: V) -> V {
@@ -48,7 +142,9 @@ CREATE TABLE IF NOT EXISTS msg_web(msg INTEGER PRIMARY KEY REFERENCES msg(id) ON
 CREATE TABLE IF NOT EXISTS msg_voice(msg INTEGER PRIMARY KEY REFERENCES msg(id) ON DELETE CASCADE, speaker TEXT NOT NULL, private INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS msg_chat ON msg(chat,id);
 CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEXT UNIQUE,at INTEGER);")?;
+        memory::initialize(&c)?;
         jobs::initialize(&c)?;
+        goals::initialize(&c)?;
         Ok(Self(c))
     }
     pub fn setting(&self) -> R<V> {
@@ -88,6 +184,17 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
                 return Err("无效设置项".into());
             }
             cfg[k] = x.clone();
+        }
+        if !matches!(
+            cfg["reply_style"].as_str(),
+            Some("natural" | "brief" | "gentle" | "lively")
+        ) {
+            return Err("未知交流风格".into());
+        }
+        for key in ["quiet_start", "quiet_end"] {
+            if !matches!(cfg[key].as_u64(), Some(0..=23)) {
+                return Err("免打扰时间应为 0 至 23 的整点".into());
+            }
         }
         if !matches!(cfg["turn_steps"].as_u64(), Some(2..=12)) {
             return Err("每轮模型步数须为 2 到 12 的整数".into());
@@ -249,13 +356,15 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
         self.rows(id, n, false, i64::MAX)
     }
     pub fn history_until(&self, id: i64, end: i64) -> R<Vec<V>> {
-        self.rows(id, 24, false, end)
+        self.rows(id, RECENT_MESSAGES, false, end)
     }
     fn rows(&self, id: i64, n: i64, display: bool, end: i64) -> R<Vec<V>> {
         // The authenticated timeline can show saved guest transcripts. Model history
         // must omit those turns, including the assistant side, before limiting rows.
         let sql = if display {
-            "SELECT role,txt,details,m.id,v.speaker,f.receipts FROM msg m
+            "SELECT role,txt,details,m.id,v.speaker,f.receipts,
+                (SELECT status FROM tool_audit WHERE user_msg=m.id AND tool IN ('remember','correct_memory') ORDER BY id DESC LIMIT 1)
+             FROM msg m
              LEFT JOIN msg_files f ON m.id=f.msg
              LEFT JOIN msg_web w ON m.id=w.msg LEFT JOIN msg_voice v ON m.id=v.msg
              WHERE chat=? AND m.id<=? ORDER BY m.id DESC LIMIT ?"
@@ -282,8 +391,13 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,txt TEX
                 }
                 if display {
                     m["id"] = json!(r.get::<_, i64>(3)?);
+                    if let Some(status) = r.get::<_, Option<String>>(6)? {
+                        m["memoryWrite"] = json!(status);
+                    }
                     if let Some(speaker) = r.get::<_, Option<String>>(4)? {
-                        m["voice"] = json!(speaker);
+                        // Legacy speaker labels stay in SQLite. Never infer owner
+                        // access from a label: the private flag controls history.
+                        m["voice"] = json!(Who::display_label(&speaker));
                     }
                     if let Some(raw) = r.get::<_, Option<String>>(5)? {
                         if let Ok(files) = serde_json::from_str::<Vec<V>>(&raw) {
@@ -348,7 +462,11 @@ mod tests {
         s.job("提醒", "b", 20, 0)?;
         assert_eq!(s.due(400)?.len(), 2);
         assert!(s.due(401)?.is_empty());
-        assert!(s.progress(id, "取消", "")?);
+        s.cancel_job(id, None)?;
+        assert_eq!(
+            s.jobs()?.iter().find(|v| v["text"] == "a").unwrap()["status"],
+            "已取消"
+        );
         assert!(s.due(700)?.is_empty());
         Ok(())
     }

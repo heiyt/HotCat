@@ -10,8 +10,8 @@ struct Request {
 }
 
 impl Request {
-    fn remaining(&self, app: &App) -> R<Duration> {
-        if app.rev.load(SeqCst) != self.rev || app.stop_service.load(SeqCst) {
+    fn remaining(&self, voice: &Runtime) -> R<Duration> {
+        if voice.turn.get() != self.rev || voice.stop_service.load(SeqCst) {
             return Err("本次唤醒已结束".into());
         }
         self.deadline
@@ -20,7 +20,7 @@ impl Request {
             .ok_or_else(|| "唤醒回应超时".into())
     }
 
-    fn generate(&self, app: &App, cfg: &V) -> R<Clip> {
+    fn generate(&self, voice: &Runtime, cfg: &V) -> R<Clip> {
         let prompt = format!(
             "你是{}，一只温柔机灵的桌面猫。有人刚唤醒你，身份未知。只说一句自然、简短、口语化的中文招呼，给对方留出说话空间。灵活变换说法，不要固定说“我在”，不要叫主人，不复述唤醒词，不编造经历。不超过15个字。可在句首附一个情绪标签，例如[happy:45]，也可用curious、playful或neutral。",
             field(cfg, "name")
@@ -35,21 +35,22 @@ impl Request {
             &messages,
             &[],
             |part| {
-                self.remaining(app)?;
+                self.remaining(voice)?;
                 bytes += part.len();
                 if bytes > 512 {
                     return Err("唤醒回应过长".into());
                 }
                 Ok(())
             },
-            self.remaining(app)?,
+            self.remaining(voice)?,
         )?;
         let (text, mood, strength) = dialog::clean(&reply.text, true);
         let text = text.trim().replace("**", "");
         if !reply.tools.is_empty() || text.is_empty() || text.chars().count() > 40 {
             return Err("唤醒回应格式异常".into());
         }
-        let sound = providers::synth_with_timeout(cfg, &text, self.remaining(app)?)?;
+        let current = voice.settings.synthesis()?;
+        let sound = providers::synth_with_timeout(&current, &text, self.remaining(voice)?)?;
         Ok(Clip {
             speech: Speech {
                 rev: self.rev,
@@ -68,12 +69,13 @@ pub(super) struct Greetings {
 }
 
 impl Greetings {
-    pub(super) fn new(app: Arc<App>, cfg: V) -> Self {
+    pub(super) fn new(voice: Arc<Runtime>) -> Self {
         let (requests, work) = mpsc::sync_channel::<Request>(1);
         let (done, results) = mpsc::channel();
         thread::spawn(move || {
             while let Ok(req) = work.recv() {
-                let result = req.generate(&app, &cfg);
+                let cfg = voice.settings.greeting();
+                let result = cfg.and_then(|cfg| req.generate(&voice, &cfg));
                 if done.send((req, result)).is_err() {
                     break;
                 }
@@ -82,31 +84,26 @@ impl Greetings {
         Self { requests, results }
     }
 
-    pub(super) fn start(&self, app: &App, rev: u64) {
-        if self
-            .requests
+    pub(super) fn start(&self, rev: u64) -> R<()> {
+        self.requests
             .try_send(Request {
                 rev,
                 deadline: Instant::now() + LIMIT,
             })
-            .is_err()
-        {
-            app.error("唤醒回应繁忙，可以直接说话");
-        }
+            .map_err(|_| "唤醒回应繁忙，可以直接说话".into())
     }
-
-    pub(super) fn take(&self, app: &App) -> Option<Clip> {
+    pub(super) fn take(&self, voice: &Runtime) -> R<Option<Clip>> {
         while let Ok((req, result)) = self.results.try_recv() {
-            if app.rev.load(SeqCst) != req.rev {
+            if voice.turn.get() != req.rev {
                 continue;
             }
             match result {
-                Ok(clip) if req.remaining(app).is_ok() => return Some(clip),
+                Ok(clip) if req.remaining(voice).is_ok() => return Ok(Some(clip)),
                 Ok(_) => continue,
-                Err(e) => app.error(format!("唤醒回应失败 · {e}，可以直接说话")),
+                Err(e) => return Err(format!("唤醒回应失败 · {e}，可以直接说话").into()),
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -125,6 +122,7 @@ mod tests {
         let cfg = json!({"name":"热猫","persona":"私人设定","model":"test-model",
             "chat_key":"fixture","chat_url":format!("{endpoint}/chat"),
             "tts_key":"fixture","tts_url":format!("{endpoint}/tts"),"tts_model":"fixture","speaker":"fixture"});
+        app.db().patch(&cfg)?;
         Ok((app, server, cfg))
     }
 
@@ -150,22 +148,26 @@ mod tests {
 
     #[test]
     fn each_wake_runs_model_and_synth_without_changing_history() -> R<()> {
-        let (app, server, cfg) = fixture()?;
-        let greetings = Greetings::new(app.clone(), cfg);
+        let (app, server, _cfg) = fixture()?;
+        let greetings = Greetings::new(app.voice.clone());
         for expected in ["嗯，怎么啦？", "听着呢。"] {
             let rev = app.stop();
-            greetings.start(&app, rev);
-            respond(model_request(&server)?, &format!("[curious:42]{expected}"))?;
+            greetings.start(rev)?;
+            let request = model_request(&server)?;
+            let speaker = format!("fixture-{rev}");
+            app.db().patch(&json!({"speaker":speaker}))?;
+            respond(request, &format!("[curious:42]{expected}"))?;
             let mut speech = server
                 .recv_timeout(Duration::from_secs(3))?
                 .ok_or("未请求朗读")?;
             assert_eq!(speech.url(), "/tts");
             let body: V = serde_json::from_reader(speech.as_reader())?;
             assert_eq!(body["input"], expected);
+            assert_eq!(body["voice"], speaker);
             speech.respond(Response::from_data(voice_core::audio::wav(&[135; 1600])))?;
             let end = Instant::now() + Duration::from_secs(3);
             let clip = loop {
-                if let Some(clip) = greetings.take(&app) {
+                if let Some(clip) = greetings.take(&app.voice)? {
                     break clip;
                 }
                 assert!(Instant::now() < end, "{}", app.live.lock().unwrap().error);
@@ -177,19 +179,19 @@ mod tests {
             assert_eq!(clip.sound?.1, 16000);
         }
         assert_eq!(app.db().last_message()?, 1);
-        assert_eq!(app.unsaid.load(SeqCst), 0);
+        assert_eq!(app.voice.pending(), 0);
         Ok(())
     }
 
     #[test]
     fn interruption_skips_synthesis_and_suppresses_stale_audio() -> R<()> {
-        let (app, server, cfg) = fixture()?;
-        let greetings = Greetings::new(app.clone(), cfg);
-        greetings.start(&app, app.stop());
+        let (app, server, _cfg) = fixture()?;
+        let greetings = Greetings::new(app.voice.clone());
+        greetings.start(app.stop())?;
         let late = model_request(&server)?;
         let next = app.stop();
         respond(late, "迟到的招呼")?;
-        greetings.start(&app, next);
+        greetings.start(next)?;
         respond(model_request(&server)?, "新的招呼")?;
         let speech = server
             .recv_timeout(Duration::from_secs(3))?
@@ -198,13 +200,13 @@ mod tests {
         app.stop();
         speech.respond(Response::from_data(voice_core::audio::wav(&[160; 1600])))?;
         // Seeing the next request proves the previous synthesis has finished.
-        greetings.start(&app, app.stop());
+        greetings.start(app.stop())?;
         let last = model_request(&server)?;
-        assert!(greetings.take(&app).is_none());
+        assert!(greetings.take(&app.voice)?.is_none());
         assert!(app.live.lock().unwrap().error.is_empty());
         respond(last, "")?;
         let (req, bad) = greetings.results.recv_timeout(Duration::from_secs(3))?;
-        assert_eq!(req.rev, app.rev.load(SeqCst));
+        assert_eq!(req.rev, app.sessions.current());
         assert!(bad.is_err());
         Ok(())
     }

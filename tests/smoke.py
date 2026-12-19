@@ -31,6 +31,16 @@ class Model(BaseHTTPRequestHandler):
             assert {'terminal_query','request_script','script_status'} <= names
             name,args=('terminal_query',{'topic':'system'}) if text=='查询终端系统' else ('request_script',{'name':'review.py'})
             emit(tool_calls=[{'id':name,'index':0,'type':'function','function':{'name':name,'arguments':json.dumps(args)}}])
+        elif text in ('请记住我偏爱青色','空口答应','拒绝的记忆'):
+            if '本轮没有记忆写入回执' in query['messages'][0]['content'] and text!='空口答应':
+                assert {x['function']['name'] for x in query['tools']}=={'remember','correct_memory'}
+                args={'text':'偏爱青色' if text!='拒绝的记忆' else '验证码 0000','explicit':True}
+                emit(tool_calls=[dict(id='mem',index=0,type='function',function=dict(name='remember',arguments=json.dumps(args)))])
+            else:
+                emit(content='[chat:cur')
+                emit(content='ious]我记下来了。')
+        elif msg.get('tool_call_id')=='mem':
+            emit(content='[chat:curious]我记住了。')
         elif msg.get('tool_call_id')=='terminal_query':
             assert 'Linux' in json.loads(text)['output']
             emit(content='查询完成')
@@ -259,6 +269,12 @@ def check_documents():
     assert api('file_preview',**file)['content']==answer['content']
     assert request_json('file_preview',name=file['name'],sha256='old').get('error')
     assert request_json('file_preview',name='../hotcat.db').get('error')
+    page='作品.HTML'
+    original=b'\xef\xbb\xbf<!doctype html>\r\n<script>throw 1</script>'
+    (root/'files'/page).write_bytes(original)
+    html=api('file_preview',name=page,sha256=hashlib.sha256(original).hexdigest())
+    assert html['name']==page and html['content'].encode('utf-8')==original
+    assert 'mime' not in html and 'base64' not in html
     key={'active':state['active'],'message':answer['id'],'name':'原文.md'}
     copy=api('file_save_reply',**key)
     assert copy['sha256']==file['sha256']
@@ -280,6 +296,28 @@ def check_documents():
     assert any(f['name']==file['name'] for f in api('file_catalog'))
     assert api('file_preview',**file)['content']==answer['content']
     assert any(m.get('files')==[file,copy] for m in api()['messages'])
+    target=root/'files/恢复测试.md'
+    target.write_text('已有内容')
+    job_id=api('create_plan',kind='后台任务',text='生成恢复测试',output_name=target.name)['id']
+    wait(lambda:api()['jobs'][0]['status']=='失败')
+    halt()
+    launch()
+    j=api()['jobs'][0]
+    assert j['id']==job_id and j['recoverable']
+    key=dict(id=job_id,rev=j['rev'])
+    assert request_json('recover_document',**key).get('error')
+    assert target.read_text()=='已有内容'
+    target.rename(root/'files/保留内容.md')
+    api('settings',value={'files':False})
+    assert request_json('recover_document',**key).get('error') and not target.exists()
+    api('settings',value={'files':True})
+    assert request_json('recover_document',id=job_id,rev=j['rev']+1).get('error')
+    api('recover_document',**key)
+    assert target.read_text()=='模拟回复。完成'
+    assert request_json('recover_document',**key).get('error')
+    recovered=api()['jobs'][0]
+    assert recovered['status']=='完成' and not recovered['recoverable']
+    assert recovered['files'][0]['name']==target.name
     print('PASS delegation, verified file, preview, copy, collisions, access and restart',flush=True)
 
 def check_condition():
@@ -386,6 +424,25 @@ def check_io():
     turn('工具remember')
     st=api()
     assert 'dummy-token' not in str(st) and st['memories'][0]['text']=='喜欢猫'
+    assert st['messages'][-2]['memoryWrite']=='完成'
+    for question in ('请记住我偏爱青色','空口答应','拒绝的记忆'):
+        api('chat',text=question)
+        wait(lambda:not api()['live']['busy'])
+        state=api()
+        answer=state['messages'][-1]['content']
+        assert '[chat' not in answer and not state['live']['error']
+        assert [m['text'] for m in state['memories']].count('偏爱青色')==1
+        assert not any('验证码' in m['text'] for m in state['memories'])
+        if question=='请记住我偏爱青色':
+            assert answer=='我记住了。' and state['messages'][-2]['memoryWrite']=='完成'
+        else:
+            assert '没有收到' in answer,answer
+    mem=next(m for m in state['memories'] if m['text']=='偏爱青色')
+    key=dict(id=mem['id'],rev=mem['rev'],previous=mem['text'])
+    api('remember',**key,text=mem['text'],kind='event',importance=5,topics='颜色')
+    assert request_json('forget',**key).get('error')
+    assert request_json('remember',**key,text='冲突更新').get('error')
+    print('PASS memory claim repair, rejected write, tags, stale edit and delete',flush=True)
     first=st['active']
     api('rename',id=first,text='第一个')
     turn('工具remind')
@@ -397,6 +454,11 @@ def check_io():
     assert not (root/'files/cat.txt').exists()
     versions=api('versions')
     assert len(versions)==1
+    api('settings',value={'files':False})
+    assert request_json('versions').get('error')
+    assert request_json('restore',name='cat.txt',version=versions[0]).get('error')
+    assert not (root/'files/cat.txt').exists()
+    api('settings',value={'files':True,'edit':True})
     api('restore',name='cat.txt',version=versions[0])
     assert (root/'files/cat.txt').read_text()=='测试文件'
     api('chat',text='延迟')
@@ -422,6 +484,10 @@ def check_io():
     st=api()
     assert st['active']==new and len(st['chats'])==2 and st['settings']['chat_key']
     assert st['jobs'][0]['status']=='已到时'
+    notice=next(x for x in st['inbox'] if x['text']=='时间到')
+    api('ack_notice',token=notice['token'])
+    assert notice not in api()['inbox']
+    assert request_json('ack_notice',token=notice['token']).get('error')
     assert all(j['id']!=stopped for j in st['jobs'])
     assert '已取消任务的迟到回复' not in str(st['messages'])
     api('delete_chat',id=new)

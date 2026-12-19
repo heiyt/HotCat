@@ -132,6 +132,27 @@ def check_turn(label, commands, approvals, malformed_first=False):
     print("PASS", label, flush=True)
 
 
+def revoke_in_flight():
+    api("select", id=0)
+    file = root / "files" / "grant.txt"
+    command = "printf A > grant.txt; sleep 3; printf B >> grant.txt"
+    model.queries = []
+    model.replies = [call(0, command), {"content": "已中止。"}]
+    api("chat", text="测试授权撤回")
+    pending = wait_for_decision_or_reply()["hostRequest"]
+    api("settings", value={"name": "fixture"})
+    api("host_decide", ticket=pending["ticket"], command=command, allow=True)
+    wait(lambda: file.exists() and file.read_text() == "A")
+    api("settings", value={"host_review": False})
+    api("settings", value={"host_review": True})
+    state = wait_for_decision_or_reply()
+    assert not state["hostRequest"] and state["recentTools"][0]["status"] == "待核实"
+    assert "中断" in state["messages"][-1]["content"]
+    time.sleep(3.1)
+    assert file.read_text() == "A"
+    print("PASS unrelated setting keeps ticket, revocation stops process and regrant cannot revive it", flush=True)
+
+
 if __name__ == "__main__":
     exe = str(Path(sys.argv[1]).resolve())
     urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
@@ -153,6 +174,7 @@ if __name__ == "__main__":
             check_turn("重复命令不得重跑", [FAIL, FAIL], [True])
             check_turn("第二次失败后停止", [FAIL, FAIL_AGAIN], [True, True])
             check_turn("格式修复只执行一次", [FIXED], [True], malformed_first=True)
+            revoke_in_flight()
         finally:
             if "proc" in globals():
                 halt()

@@ -16,6 +16,7 @@ use std::{
 };
 pub type Frame = [i16; 320];
 pub const RATE: u32 = 16000;
+const CAPTURE_FRAMES: usize = 50;
 pub fn power(frame: &[i16]) -> f32 {
     (frame.iter().map(|&s| (s as f32).powi(2)).sum::<f32>() / frame.len().max(1) as f32).sqrt()
         / 32768.
@@ -123,6 +124,30 @@ struct Playback {
     rendered: AtomicU64,
     signal: AtomicU64,
 }
+impl Playback {
+    // The device callback may run without pacing (ALSA null). Never hold
+    // the playback lock while filtering the echo reference or filling silence.
+    fn render<T: SizedSample + FromSample<i16>>(&self, data: &mut [T], channels: usize) {
+        let mut count = 0;
+        let mut signal = 0;
+        let mut peak = 0u16;
+        if let Ok(mut queue) = self.queue.try_lock() {
+            count = queue.len().min(data.len() / channels);
+            for (row, s) in data.chunks_exact_mut(channels).zip(queue.drain(..count)) {
+                signal += u64::from(s.unsigned_abs() > 32);
+                peak = peak.max(s.unsigned_abs());
+                row.fill(T::from_sample(s));
+            }
+        }
+        data[count * channels..].fill(T::from_sample(0));
+        self.rendered.fetch_add(count as u64, Ordering::Relaxed);
+        self.signal.fetch_add(signal, Ordering::Relaxed);
+        self.volume
+            .store((peak as u32 * 100 / 10000).min(100), Ordering::Relaxed);
+        self.ticks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn input<T: SizedSample>(
     dev: &Device,
     c: &StreamConfig,
@@ -151,30 +176,20 @@ fn output<T: SizedSample + FromSample<i16>>(
     c: &StreamConfig,
     tx: SyncSender<Frame>,
     out: Arc<Playback>,
-) -> Result<Stream> {
+) -> Result<Stream>
+where
+    f32: FromSample<T>,
+{
     let ch = c.channels as usize;
     let mut sink = Sink::new(c.sample_rate.0, tx);
     let failed = out.clone();
     dev.build_output_stream(
         c,
         move |data: &mut [T], _| {
-            let mut q = out.queue.try_lock().ok();
-            let count = q.as_ref().map_or(0, |v| v.len().min(data.len() / ch));
-            let mut signal = 0;
-            let mut peak = 0u16;
-            for row in data.chunks_exact_mut(ch) {
-                let s = q.as_mut().and_then(|v| v.pop_front()).unwrap_or(0);
-                signal += u64::from(s.unsigned_abs() > 32);
-                peak = peak.max(s.unsigned_abs());
-                row.fill(T::from_sample(s));
-                sink.push(s as f32 / 32768.);
+            out.render(data, ch);
+            for frame in data.chunks_exact(ch) {
+                sink.push(frame[0].to_sample::<f32>());
             }
-            drop(q);
-            out.rendered.fetch_add(count as u64, Ordering::Relaxed);
-            out.signal.fetch_add(signal, Ordering::Relaxed);
-            out.volume
-                .store((peak as u32 * 100 / 10000).min(100), Ordering::Relaxed);
-            out.ticks.fetch_add(1, Ordering::Relaxed);
         },
         move |_| failed.failed.store(true, Ordering::Relaxed),
         None,
@@ -315,7 +330,7 @@ impl<P: Profile> Audio<P> {
         audio.clear_input();
         record.play().map_err(|e| e.to_string())?;
         audio._streams.push(record);
-        let (tx, rx) = sync_channel(50);
+        let (tx, rx) = sync_channel(CAPTURE_FRAMES);
         let rr = std::mem::replace(&mut audio.rx, rx);
         let levels = audio.out.clone();
         std::thread::spawn(move || {
@@ -434,7 +449,10 @@ impl<P: Profile> Audio<P> {
         }
     }
     pub fn release_device(&mut self) -> u32 {
-        self._streams.clear();
+        // Output was built first. Join capture before dropping playback.
+        while let Some(stream) = self._streams.pop() {
+            drop(stream);
+        }
         self.rate
     }
     pub fn restore_reply(&self, mut pending: VecDeque<i16>, rate: u32) -> Result<()> {
@@ -446,7 +464,8 @@ impl<P: Profile> Audio<P> {
         }
     }
     pub fn clear_input(&mut self) {
-        while self.rx.try_recv().is_ok() {}
+        // Drop at most one full backlog. A producer can continuously refill it.
+        for _ in self.rx.try_iter().take(CAPTURE_FRAMES) {}
         self.last = Instant::now();
     }
     pub fn stop(&self) {
@@ -502,6 +521,26 @@ impl<P: Profile> Audio<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn callback_never_waits_for_the_writer_or_discards_unplayed_samples() {
+        let out = Playback::default();
+        let mut queue = out.queue.lock().unwrap();
+        queue.extend([i16::MIN, 6000, -7]);
+        let mut data = [9i16; 4];
+        out.render(&mut data, 2);
+        assert_eq!(data, [0; 4]);
+        assert_eq!(queue.len(), 3);
+        drop(queue);
+        out.render(&mut data, 2);
+        assert_eq!(data, [i16::MIN, i16::MIN, 6000, 6000]);
+        assert_eq!(out.volume.load(Ordering::Relaxed), 100);
+        let mut tail = [0u16; 4];
+        out.render(&mut tail, 2);
+        assert_eq!(tail, [32761, 32761, 32768, 32768]);
+        assert_eq!(out.rendered.load(Ordering::Relaxed), 3);
+        assert_eq!(out.signal.load(Ordering::Relaxed), 2);
+        assert!(out.queue.lock().unwrap().is_empty());
+    }
     #[test]
     fn raw_meter_distinguishes_stuck_input_from_mute_speech_and_short_dips() {
         let out = Playback::default();

@@ -25,6 +25,15 @@ pub enum Comparison {
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Rule {
+    Combined {
+        metric: Metric,
+        comparison: Comparison,
+        hold: u32,
+        #[serde(default)]
+        any: bool,
+        #[serde(default)]
+        second: Option<Clause>,
+    },
     Event {
         event: Event,
     },
@@ -35,6 +44,22 @@ pub enum Rule {
         comparison: Comparison,
     },
 }
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Clause {
+    metric: Metric,
+    comparison: Comparison,
+    threshold: i64,
+}
+impl Clause {
+    fn rule(self) -> Rule {
+        Rule::Threshold {
+            metric: self.metric,
+            comparison: self.comparison,
+        }
+    }
+}
+
 impl Default for Rule {
     fn default() -> Self {
         Self::Threshold {
@@ -52,7 +77,29 @@ pub enum Transition {
 }
 
 impl Rule {
+    pub fn hold(&self) -> u32 {
+        match self {
+            Self::Combined { hold, .. } => *hold,
+            _ => 0,
+        }
+    }
     pub fn validate(&self, threshold: i64) -> R<()> {
+        if let Self::Combined {
+            metric,
+            comparison,
+            second,
+            hold,
+            any,
+        } = *self
+        {
+            if hold > 86400 || (any && second.is_none()) {
+                return Err("请核对持续秒数和第二个条件".into());
+            }
+            if let Some(extra) = second {
+                extra.rule().validate(extra.threshold)?;
+            }
+            return Self::Threshold { metric, comparison }.validate(threshold);
+        }
         let Self::Threshold { metric, .. } = self else {
             return if threshold == 0 {
                 Ok(())
@@ -72,6 +119,35 @@ impl Rule {
         Ok(())
     }
     pub fn evaluate(&self, data: &Readings, threshold: i64, latched: bool) -> Transition {
+        if let Self::Combined {
+            metric,
+            comparison,
+            second,
+            any,
+            ..
+        } = *self
+        {
+            let a = Self::Threshold { metric, comparison }.evaluate(data, threshold, latched);
+            let Some(extra) = second else { return a };
+            let b = extra.rule().evaluate(data, extra.threshold, latched);
+            use Transition::*;
+            // For AND, either side leaving its hysteresis band rearms the
+            // group. OR requires both to leave. Missing is never a reset.
+            return match (a, b) {
+                (Trigger(x), Trigger(y)) | (Reset(x), Reset(y)) => {
+                    let msg = format!("{x}，{y}");
+                    if latched {
+                        Reset(msg)
+                    } else {
+                        Trigger(msg)
+                    }
+                }
+                (Trigger(msg), _) | (_, Trigger(msg)) if any => Trigger(msg),
+                (Reset(msg), _) | (_, Reset(msg)) if !any => Reset(msg),
+                (Missing(msg), _) | (_, Missing(msg)) => Missing(msg),
+                _ => Stable,
+            };
+        }
         let Self::Threshold { metric, comparison } = *self else {
             return Transition::Stable;
         };

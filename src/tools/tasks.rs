@@ -2,7 +2,7 @@
 use super::*;
 use db::Plan;
 
-pub(super) fn catalog(can_create: bool, control: bool) -> Vec<V> {
+pub(super) fn catalog(can_create: bool, control: bool) -> Vec<Definition> {
     let id = &[("id", "string")];
     let mut parameters = vec![("title", "string"), ("text", "string")];
     let mut description=String::from("自主判断耗时，复杂调研、多步查询整理、长篇报告和明确要求后台的工作应先入队，无需用户说后台。简单问答、单次查询和定时任务不用。text 只写完整独立的工作指令。");
@@ -18,8 +18,8 @@ pub(super) fn catalog(can_create: bool, control: bool) -> Vec<V> {
     let policy = format!(
         "仅按用户明确指定的动作和数值安排。op 支持 {actions}。无参数时 value 填 0。不支持脚本。"
     );
-    vec![
-        tool("condition", &format!("只安排一个触发条件。指标 metric 选 cpu 温度℃、memory 内存占用%、watts 整机功率W、milliamps 电流mA，comparison 为 gte 达到或 lte 降到，threshold 为整数。事件 metric 选 board_offline 控制板掉线、board_online 恢复连接、file_added 工作区新增文件，此时 comparison 填 event，threshold 填 0。op 选 notify 仅提醒、model 运行只读模型任务或指定系统动作。只有明确要求分析整理才用 model，重复触发可能计费，不读取文件名或内容。text 为提醒或独立任务指令。{policy}"),
+    let mut catalog=vec![
+        tool("condition", &format!("指标可选持续秒数 hold，可加第二组指标 second，any 为 true 表示任一满足，默认同时满足。事件只支持单条件。指标 metric 选 cpu 温度℃、memory 内存占用%、watts 整机功率W、milliamps 电流mA，comparison 为 gte 达到或 lte 降到，threshold 为整数。事件 metric 选 board_offline 控制板掉线、board_online 恢复连接、file_added 工作区新增文件，此时 comparison 填 event，threshold 填 0。op 选 notify 仅提醒、model 运行只读模型任务或指定系统动作。只有明确要求分析整理才用 model，重复触发可能计费，不读取文件名或内容。text 为提醒或独立任务指令。{policy}"),
             &[("title","string"),("text","string"),("metric","string"),("comparison","string"),("threshold","integer"),("op","string"),("value","integer")]),
         tool("device_schedule",&format!("定时运行系统动作。when 为设备本地 YYYY-MM-DD HH:MM 或 +秒数，period 单次0否则周期秒数。{policy}"), &[("title","string"),("text","string"),("when","string"),("period","integer"),("op","string"),("value","integer")]),
         tool("background",&description,&parameters),
@@ -30,7 +30,22 @@ pub(super) fn catalog(can_create: bool, control: bool) -> Vec<V> {
         tool("pause_job","暂停指定内部 id的待触发任务",id),
         tool("resume_job","恢复指定内部 id的暂停任务",id),
         tool("cancel","取消指定内部 id的提醒或任务，停止后续步骤",id),
-    ]
+    ];
+    for tool in &mut catalog[..2] {
+        let mut ops = vec!["status"];
+        if tool.name == "condition" {
+            ops.extend(["notify", "model"]);
+        }
+        if control {
+            ops.extend(["volume", "mute", "unmute", "brightness"]);
+        }
+        tool.input_schema["properties"]["op"]["enum"] = json!(ops);
+    }
+    let p = &mut catalog[0].input_schema["properties"];
+    p["hold"] = json!({"type":"integer","minimum":0,"maximum":86400});
+    p["any"] = json!({"type":"boolean"});
+    p["second"] = json!({"type":"object","properties":{"metric":{"type":"string"},"comparison":{"type":"string"},"threshold":{"type":"integer"}},"required":["metric","comparison","threshold"],"additionalProperties":false});
+    catalog
 }
 
 pub(super) fn execute(a: &App, voice: bool, name: &str, x: &V, start: i64, chat: i64) -> R<String> {
@@ -92,8 +107,18 @@ pub(super) fn execute(a: &App, voice: bool, name: &str, x: &V, start: i64, chat:
         "condition" | "device_schedule" => {
             if name == "condition" {
                 plan.kind = "条件触发".into();
+                let combined =
+                    x.get("second").is_some() || x.get("hold").is_some() || x.get("any").is_some();
                 plan.rule = if x["comparison"] == "event" {
+                    if combined {
+                        return Err("事件不支持组合或持续时间".into());
+                    }
                     serde_json::from_value(json!({"event": x["metric"]}))?
+                } else if combined {
+                    serde_json::from_value(
+                        json!({"metric":x["metric"],"comparison":x["comparison"],
+                    "second":x["second"],"any":x.get("any").cloned().unwrap_or(json!(false)),"hold":x.get("hold").cloned().unwrap_or(json!(0))}),
+                    )?
                 } else {
                     serde_json::from_value(
                         json!({"metric":x["metric"],"comparison":x["comparison"]}),

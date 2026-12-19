@@ -65,8 +65,9 @@ impl Watcher {
                         .collect(),
                 ),
                 Err(e) => {
-                    self.files = None;
-                    return Err(e);
+                    // Only reset the file baseline. A board edge cannot be replayed.
+                    app.error(format!("工作区事件采集失败 · {e}"));
+                    None
                 }
             }
         } else {
@@ -106,4 +107,41 @@ fn initial_connection_and_existing_files_are_not_events() {
     assert_eq!(w.changes(Some(true), None), [BoardOnline]);
     assert!(w.changes(None, None).is_empty());
     assert!(w.changes(Some(false), snapshot(&["new"])).is_empty());
+}
+
+#[test]
+fn missing_workspace_does_not_swallow_board_edges() -> R<()> {
+    use crate::{conditions::Rule, db, workspace::test_root};
+    let root = test_root("event-sources");
+    let files = root.join("files");
+    let db = db::Store::open(":memory:".as_ref())?;
+    db.patch(&serde_json::json!({"files":true}))?;
+    for event in [Event::BoardOffline, Event::FileAdded] {
+        db.create_plan(
+            &db::Plan {
+                kind: "条件触发".into(),
+                text: event.description().into(),
+                rule: Rule::Event { event },
+                ..Default::default()
+            },
+            0,
+            "text",
+        )?;
+    }
+    let app = App::new(db, files.clone(), std::sync::mpsc::sync_channel(1).0);
+    let mut w = Watcher::default();
+    app.live.lock().unwrap().board_online = Some(true);
+    assert!(w.poll(&app)?.is_empty());
+    assert!(app.live.lock().unwrap().error.contains("工作区"));
+    app.live.lock().unwrap().board_online = Some(false);
+    let notices = w.poll(&app)?;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains(Event::BoardOffline.description()));
+    std::fs::create_dir(&files)?;
+    std::fs::write(files.join("old"), "old")?;
+    assert!(w.poll(&app)?.is_empty());
+    std::fs::write(files.join("new"), "new")?;
+    assert_eq!(w.poll(&app)?.len(), 1);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }

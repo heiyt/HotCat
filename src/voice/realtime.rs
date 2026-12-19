@@ -120,8 +120,8 @@ impl Call {
             mic: input,
             out,
         };
-        let epoch = a.chat_epoch.load(SeqCst);
-        let rev = a.rev.load(SeqCst);
+        let epoch = a.sessions.epoch();
+        let rev = a.sessions.current();
         thread::Builder::new()
             .name("hotcat-realtime".into())
             .spawn(move || {
@@ -158,8 +158,8 @@ impl Call {
                 Duration::from_secs(35)
             };
     }
-    fn tick(&mut self, a: &App, audio: &mut Audio<Cat>, frame: Frame) -> R<bool> {
-        if self.epoch != a.chat_epoch.load(SeqCst) || self.rev != a.rev.load(SeqCst) {
+    fn tick(&mut self, a: &App, audio: &mut worker::Device, frame: Frame) -> R<bool> {
+        if self.epoch != a.sessions.epoch() || self.rev != a.sessions.current() {
             return Ok(false);
         }
         if self.draining {
@@ -251,22 +251,31 @@ impl Call {
     }
 }
 
-pub(super) fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) -> R<bool> {
-    let mut audio = Audio::<Cat>::open_filtered(None)?;
+pub(super) fn run(
+    a: &App,
+    c: &V,
+    epoch: u64,
+    control: &Receiver<Control>,
+    audio: &mut worker::Device,
+) -> R<bool> {
     let mut wake = Wake::new(field(c, "wake")).map_err(|e| e.to_string())?;
     let mut guard = WakeGuard::default();
     let mut call: Option<Call> = None;
-    while !a.stop_service.load(SeqCst) && a.settings.load(SeqCst) == epoch {
+    audio.clear_input();
+    while !a.stop_service.load(SeqCst) && a.voice.epoch() == epoch {
         let Some(frame) = audio.read()? else {
             thread::sleep(Duration::from_millis(4));
             continue;
         };
-        let cmd = control.try_recv().ok();
+        if a.voice.epoch() != epoch {
+            break;
+        }
+        let cmd = super::command(control, epoch);
         if let Some(link) = call.as_mut() {
-            let cont = if matches!(cmd, Some(Control::Hang)) {
+            let cont = if matches!(cmd, Some(Control::Hang(_))) {
                 false
             } else {
-                link.tick(a, &mut audio, frame).unwrap_or_else(|e| {
+                link.tick(a, audio, frame).unwrap_or_else(|e| {
                     a.error(e);
                     false
                 })
@@ -275,22 +284,24 @@ pub(super) fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) 
                 call = None;
                 audio.stop();
                 guard.after_hangup(&mut wake);
-                a.guest.lock().unwrap().clear();
+                a.sessions.clear_guest();
             }
-        } else if matches!(cmd, Some(Control::Call))
+        } else if matches!(cmd, Some(Control::Call(_)))
             || (guard.listen(false) && wake.feed(&frame).map_err(|e| e.to_string())?)
         {
             let _dispatch = a.dispatch.lock().unwrap();
-            if epoch != a.settings.load(SeqCst) {
+            if epoch != a.voice.epoch() {
                 break;
             }
-            a.stop();
-            a.guest.lock().unwrap().clear();
-            a.live.lock().unwrap().error.clear();
-            match Call::connect(a, c) {
+            a.stop_voice();
+            a.sessions.clear_guest();
+            a.emit(crate::Event::ClearError);
+            a.emit(crate::Event::ForgetTone);
+            let current = a.db().setting()?;
+            match Call::connect(a, &current) {
                 Ok(started) => {
                     call = Some(started);
-                    super::chime(&mut audio)?;
+                    super::chime(audio)?;
                 }
                 Err(e) => {
                     a.error(e);
@@ -298,30 +309,26 @@ pub(super) fn run(a: &Arc<App>, c: &V, epoch: u64, control: &Receiver<Control>) 
                 }
             }
         }
-        let mut live = a.live.lock().unwrap();
-        live.ready = true;
-        live.audio_error.clear();
-        live.active = call.is_some();
-        if live.active {
-            live.who = "访客".into();
+        if call.is_some() {
+            a.sessions.label_if_idle("访客");
         }
-        live.phase = call
+        let phase = call
             .as_ref()
             .map(|c| c.phase.with_playback(audio.playing()));
-        live.speaking = live.phase == Some(Phase::Speaking);
-        live.mouth = if live.speaking { audio.level() } else { 0 };
-        live.strength = if live.speaking { 55 } else { 0 };
-        live.emotion = call
+        let playback = call
             .as_ref()
-            .filter(|_| live.speaking)
-            .map(|v| v.mood.clone())
-            .unwrap_or_else(|| {
-                if live.phase == Some(Phase::Thinking) {
-                    "thinking".into()
-                } else {
-                    "neutral".into()
-                }
+            .filter(|_| phase == Some(Phase::Speaking))
+            .map(|c| behavior::Playback {
+                mood: &c.mood,
+                mouth: audio.level(),
+                strength: 55,
             });
+        let frame = behavior::Frame {
+            phase,
+            thinking: phase == Some(Phase::Thinking),
+            playback,
+        };
+        a.behavior.publish(frame, || a.voice.epoch() == epoch);
     }
     Ok(false)
 }

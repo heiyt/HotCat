@@ -2,8 +2,9 @@
 use super::*;
 use std::process::{Command, Output, Stdio};
 mod backlight;
-mod volume;
+pub mod capabilities;
 pub mod sensors;
+mod volume;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -22,6 +23,9 @@ impl Action {
         if *self != Self::Status && cfg["volume"] != true {
             return Err("音量和亮度控制权限未开启".into());
         }
+        self.validate_value()
+    }
+    pub(crate) fn validate_value(&self) -> R<()> {
         match self {
             Self::Volume { value } if !(0..=80).contains(value) => {
                 Err("音量必须在 0 到 80 之间".into())
@@ -82,7 +86,7 @@ pub fn info() -> V {
             Some(json!({"zone":kind.trim(),"celsius":val/1000.}))
         })
         .collect::<Vec<_>>();
-    json!({"temperature":zones,"memory":fs::read_to_string("/proc/meminfo").unwrap_or_default().lines().take(3).collect::<Vec<_>>(),"uptime":fs::read_to_string("/proc/uptime").unwrap_or_default().split_whitespace().next()})
+    json!({"disk":capabilities::disk(),"temperature":zones,"memory":fs::read_to_string("/proc/meminfo").unwrap_or_default().lines().take(3).collect::<Vec<_>>(),"uptime":fs::read_to_string("/proc/uptime").unwrap_or_default().split_whitespace().next()})
 }
 
 #[test]

@@ -18,8 +18,11 @@ fn echo_cannot_pass_as_a_generated_file() -> R<()> {
         )));
     let line = done(&f)?;
     assert!(line.get("files").is_none());
-    assert_eq!(f.app.tts.queued_text(), "本轮没有生成新附件，请再试一次。");
-    assert_eq!(line["content"], f.app.tts.queued_text());
+    assert_eq!(
+        f.app.voice.queued_text(),
+        "本轮没有生成新附件，请再试一次。"
+    );
+    assert_eq!(line["content"], f.app.voice.queued_text());
     assert!(f.app.db().recent_tools(10)?.is_empty());
     Ok(())
 }
@@ -40,7 +43,7 @@ fn consecutive_owner_drawings_survive_echo_collision_and_repeated_pixels() -> R<
             assert!(!turns
                 .iter()
                 .any(|m| field(m, "content").contains("已生成附件")));
-            assert!(f.app.tts.queued_text().is_empty());
+            assert!(f.app.voice.queued_text().is_empty());
         }
         let name = format!("draw{i}.py");
         let source =
@@ -66,7 +69,7 @@ fn consecutive_owner_drawings_survive_echo_collision_and_repeated_pixels() -> R<
         )?;
         assert_eq!(preview["mime"], "image/png");
         hashes.push(file["sha256"].clone());
-        assert_eq!(f.app.tts.queued_text(), "画好啦。");
+        assert_eq!(f.app.voice.queued_text(), "画好啦。");
         assert_eq!(
             state(&f.app)?["messages"].as_array().unwrap().len(),
             2 * (i + 1)

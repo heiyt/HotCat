@@ -1,55 +1,12 @@
 //! One bounded stream at a time. No local execution and no reinterpretation
 //! of content as a tool call, even during repair.
 use super::*;
-use std::collections::HashSet;
+use crate::agent::{prepare, Call};
 
 pub(super) enum Step {
     Text { body: String, sent: usize },
     Calls(Vec<Call>),
 }
-pub(super) struct Call {
-    pub id: String,
-    name: String,
-    args: V,
-}
-impl Call {
-    pub fn resolve(&self, previous: Option<&V>) -> R<(&str, V)> {
-        if self.name == "save_last_reply" {
-            return Ok((
-                "save_file",
-                json!({"name":field(&self.args,"name"),"content":previous.ok_or("没有可保存的上一条回复")?}),
-            ));
-        }
-        Ok((&self.name, self.args.clone()))
-    }
-}
-fn parse(calls: &[V], allowed: &[&str]) -> R<Vec<Call>> {
-    let mut ids = HashSet::new();
-    calls
-        .iter()
-        .map(|tool| {
-            let name = field(&tool["function"], "name");
-            if !allowed.contains(&name) {
-                return Err("模型请求了当前未授权的功能".into());
-            }
-            let args: V = serde_json::from_str(field(&tool["function"], "arguments"))?;
-            let id = field(tool, "id");
-            if !args.is_object() || id.is_empty() || !ids.insert(id) {
-                return Err("工具调用格式无效".into());
-            }
-            // No sibling action can rely on the outcome of a pending approval.
-            if name == "host_command" && (calls.len() != 1 || !args["command"].is_string()) {
-                return Err("主机命令必须单独提交".into());
-            }
-            Ok(Call {
-                id: id.into(),
-                name: name.into(),
-                args,
-            })
-        })
-        .collect()
-}
-
 pub(super) struct Conversation<'a> {
     cfg: &'a V,
     prompt: String,
@@ -67,9 +24,9 @@ impl<'a> Conversation<'a> {
             repaired: false,
         }
     }
-    pub fn receipt(&mut self, id: String, result: String) {
+    pub fn receipt(&mut self, result: executor::ToolResponse) {
         self.msgs
-            .push(json!({"role":"tool","tool_call_id":id,"content":result}))
+            .push(json!({"role":"tool","tool_call_id":result.id,"content":result.content}))
     }
     pub fn next(
         &mut self,
@@ -78,14 +35,15 @@ impl<'a> Conversation<'a> {
         mut tools: Vec<V>,
         first: bool,
     ) -> R<Step> {
+        let confirmed = actions.ledger.confirmed();
         let mut prompt = self.prompt.clone();
         if actions.sources.attempted() {
             prompt.push(' ');
             prompt.push_str(actions.sources.guidance());
         }
-        let command = &actions.command;
+        let command = actions.planner.command();
         prompt.push_str(command.guidance(!tools.is_empty()));
-        if actions.skipped.is_some() {
+        if actions.planner.skipped().is_some() {
             prompt.push_str(" 部分步骤已跳过。只根据成功回执总结有用信息，以 [chat] 开头。不要声称已完成跳过的操作或正在等待授权。系统会另行说明跳过原因。");
         }
         let mut repair = Repair::None;
@@ -98,28 +56,35 @@ impl<'a> Conversation<'a> {
             self.msgs[0]["content"] = json!(prompt);
             // The provider may stream an affirmative preamble before tool_calls.
             let mut delivery = output::Delivery::default();
-            let speak = allowed.iter().all(|n| *n == "goodbye") && actions.device.is_empty();
+            let speak = allowed.iter().all(|n| *n == "goodbye") && !actions.ledger.changes();
             // Wait for the complete summary after a command. Its last chunk may
             // contain a new action. Never speak a partial, unverified result.
-            let draft = actions.write_error.is_none()
+            let draft = !actions.ledger.changes()
                 && command.last().is_none()
-                && actions.skipped.is_none()
-                && !actions.read_only()
+                && actions.planner.skipped().is_none()
+                && !actions.planner.read_only()
                 && repair == Repair::None;
-            let response = providers::chat(self.cfg, &self.msgs, &tools, |part| {
-                delivery.push(t, part, speak, draft, first)
-            });
+            let left = actions.planner.remaining();
+            let response = if left.is_zero() {
+                Err("本轮处理超时，请核对执行记录".into())
+            } else {
+                t.app.model.stream(
+                    self.cfg,
+                    &self.msgs,
+                    &tools,
+                    |part| delivery.push(t, part, speak, draft, first),
+                    left.min(Duration::from_secs(45)),
+                    || t.current() && !t.app.stop_service.load(SeqCst),
+                )
+            };
             t.check()?;
-            if let Some(reason) = actions.skipped {
+            if let Some(reason) = actions.planner.skipped() {
                 return Ok(partial_answer(response.ok(), reason));
             }
             let r = match response {
                 Ok(reply) => reply,
-                Err(_) if actions.read_only() => {
-                    return fallback(
-                        t,
-                        "文件或任务记录查询已结束，但模型没有返回完整的分析结果。".into(),
-                    );
+                Err(_) if actions.planner.read_only() => {
+                    return fallback(t, "只读查询已结束，但模型没有返回完整的分析结果。".into());
                 }
                 Err(err) => {
                     return match command.summary() {
@@ -127,6 +92,19 @@ impl<'a> Conversation<'a> {
                             body: body + "模型未能返回完整说明。",
                             sent: 0,
                         }),
+                        None if t.job == 0
+                            && (!confirmed.is_empty() || !actions.notices.is_empty()) =>
+                        {
+                            let summary = if confirmed.is_empty() {
+                                "已生成的附件已保留".into()
+                            } else {
+                                confirmed.clone()
+                            };
+                            Ok(Step::Text {
+                                body: format!("{summary}。后续模型回复中断，请核对执行记录。"),
+                                sent: 0,
+                            })
+                        }
                         None => Err(err),
                     }
                 }
@@ -136,13 +114,13 @@ impl<'a> Conversation<'a> {
                 if t.voice && first && repair == Repair::None && output::pure_chat(&r.text) {
                     return Err("本轮已进入纯对话，未执行后续工具".into());
                 }
-                if let Ok(calls) = parse(&r.tools, &allowed) {
+                if let Ok(calls) = prepare(&r.tools, &allowed, &tools) {
                     self.msgs
                         .push(json!({"role":"assistant","content":"","tool_calls":r.tools}));
                     return Ok(Step::Calls(calls));
                 }
             }
-            if actions.read_only()
+            if actions.planner.read_only()
                 && (!r.tools.is_empty()
                     || output::malformed(&r.text)
                     || output::invalid_notice(&r.text)
@@ -154,8 +132,72 @@ impl<'a> Conversation<'a> {
                         .into(),
                 );
             }
-            let issue = repair.classify(&r, command.last().is_some());
+            let mut issue = repair.classify(&r, command.last().is_some());
+            if issue == Repair::None
+                && t.job == 0
+                && !actions
+                    .ledger
+                    .has(tools::registry::Effect::Memory, db::ToolState::Complete)
+                && output::memory_claim(&clean(&r.text, true).0)
+            {
+                if first && allowed.contains(&"remember") && !self.repaired && delivery.sent == 0 {
+                    issue = Repair::Memory;
+                } else {
+                    t.clear_draft();
+                    let reason = if !t.who.personal() {
+                        "访客对话不会写入主人记忆。"
+                    } else if self.cfg["tools"] != true {
+                        "工具调用已关闭，这次没有写入长期记忆。可以在记忆页手动添加。"
+                    } else {
+                        "这次没有收到长期记忆写入成功的回执，请在记忆页核对。"
+                    };
+                    let mut body = confirmed.clone();
+                    if !body.is_empty() {
+                        body.push('。');
+                    }
+                    body.push_str(reason);
+                    return fallback(t, body);
+                }
+            }
+            if issue == Repair::None
+                && clean(&r.text, true).0.trim().is_empty()
+                && t.job == 0
+                && (!confirmed.is_empty() || !actions.notices.is_empty())
+            {
+                return fallback(
+                    t,
+                    format!(
+                        "{}。后续回复为空，请核对本轮回执和附件。",
+                        if confirmed.is_empty() {
+                            "已生成的附件已保留".into()
+                        } else {
+                            confirmed.clone()
+                        }
+                    ),
+                );
+            }
             if issue == Repair::None {
+                // Verify provider prose here. Local interruption and recovery messages
+                // are already derived from receipts and must survive unchanged.
+                let text = clean(&r.text, true).0;
+                if let Some(effect) = output::action_claim(&text) {
+                    if t.job == 0 || !actions.ledger.has(effect, db::ToolState::Complete) {
+                        t.clear_draft();
+                        return fallback(t, actions.ledger.verify_claim(effect, &text));
+                    }
+                }
+                if actions
+                    .ledger
+                    .has(tools::registry::Effect::Script, db::ToolState::Pending)
+                    && !text.contains("确认")
+                {
+                    return fallback(
+                        t,
+                        actions
+                            .ledger
+                            .verify_claim(tools::registry::Effect::Script, &text),
+                    );
+                }
                 return Ok(Step::Text {
                     body: r.text,
                     sent: delivery.sent,
@@ -195,6 +237,7 @@ fn partial_answer(reply: Option<providers::Reply>, reason: &str) -> Step {
     let summary = reply.filter(|r| {
         r.tools.is_empty()
             && output::pure_chat(&r.text)
+            && output::action_claim(&clean(&r.text, true).0).is_none()
             && !output::malformed(&r.text)
             && !output::invalid_notice(&r.text)
     });
@@ -217,6 +260,7 @@ enum Repair {
     None,
     Format,
     Attachment,
+    Memory,
 }
 
 impl Repair {
@@ -241,6 +285,10 @@ impl Repair {
 
     fn prepare(&self, prompt: &mut String, tools: &mut Vec<V>) {
         match self {
+            Self::Memory => {
+                tools.retain(|f|matches!(field(&f["function"],"name"),"remember"|"correct_memory"));
+                prompt.push_str(" 本轮没有记忆写入回执。只按当前用户原话重新判断是否需要记忆，遵守自动记忆开关和隐私限制。需要时使用原生记忆工具，否则正常回答，不要声称已保存。");
+            }
             Self::Attachment => {
                 tools.retain(|f| matches!(field(&f["function"], "name"), "save_file" | "request_script"));
                 prompt.push_str(" 本轮没有生成附件。上条是无效回执。请只按用户本次要求工作。需要新图时新建独立脚本并实际运行，禁止复述旧回执。");
@@ -251,46 +299,5 @@ impl Repair {
                 prompt.push_str(" 上次操作格式无效。需要操作时仅用接口原生 tool_calls，主机命令单独申请。不复述标记，不重复已回执的操作。不能继续时用普通文本说明原因。"),
             Self::None => {}
         }
-    }
-}
-
-#[test]
-fn host_approval_cannot_be_batched_or_preplanned() {
-    let proposed = |id| json!({"id":id,"function":{"name":"host_command","arguments":r#"{"command":"true"}"#}});
-    let allowed = ["host_command", "system_info"];
-    assert!(parse(&[proposed("a"), proposed("b")], &allowed).is_err());
-    let query = json!({"id":"t","function":{"name":"system_info","arguments":"{}"}});
-    assert!(parse(&[query, proposed("a")], &allowed).is_err());
-    assert!(parse(&[proposed("a")], &[]).is_err());
-}
-
-#[test]
-fn reject_incomplete_or_ambiguous_calls_before_dispatch() {
-    let a = json!({"id":"a","function":{"name":"volume","arguments":"{\"value\":1}"}});
-    let b = json!({"id":"b","function":{"name":"brightness","arguments":"{\"value\":10}"}});
-    let allowed = ["volume", "brightness"];
-    assert!(parse(&[a.clone(), a.clone()], &allowed).is_err());
-    assert!(parse(&[a.clone(), b.clone()], &["volume"]).is_err());
-    let batch = parse(&[a, b], &allowed).unwrap();
-    assert_eq!(batch[0].args["value"], 1);
-    assert_eq!(batch[1].args["value"], 10);
-    use system::Action;
-    let decoded = batch
-        .iter()
-        .map(|c| tools::device_action(&c.name, &c.args))
-        .collect::<R<Vec<_>>>()
-        .unwrap();
-    assert_eq!(
-        decoded,
-        [
-            Action::Volume { value: 1 },
-            Action::Brightness { value: 10 }
-        ]
-    );
-    for (value, op) in [(-1, Action::Mute), (-2, Action::Unmute)] {
-        assert_eq!(
-            tools::device_action("volume", &json!({"value":value})).unwrap(),
-            op
-        );
     }
 }

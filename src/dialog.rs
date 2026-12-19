@@ -1,13 +1,21 @@
 use super::*;
 use crate::providers::field;
 mod policy;
+mod queue;
 mod session;
-pub use session::{record_guest, GuestSession};
+pub use queue::{submit, submit_voice, Origin};
+pub use session::record_guest;
 
 mod executor;
+mod receipts;
+
+pub(crate) struct Reply {
+    pub text: String,
+    pub outcome: db::JobOutcome,
+}
 mod model;
 mod output;
-mod recovery;
+use crate::agent;
 pub use output::{attachment_notice, clean, history_text, invalid_notice};
 
 struct Turn {
@@ -18,21 +26,26 @@ struct Turn {
     chat: i64,
     user_msg: Option<i64>,
     job: i64,
+    job_revision: i64,
     scheduled: bool,
     start: i64,
 }
 impl Turn {
+    fn lane(&self) -> Lane {
+        if self.job > 0 {
+            Lane::Job(self.job, self.job_revision)
+        } else {
+            Lane::Turn(self.rev)
+        }
+    }
     fn current(&self) -> bool {
         if self.job > 0 {
             self.app
                 .db()
-                .0
-                .query_row("SELECT status FROM jobs WHERE id=?", [self.job], |r| {
-                    r.get::<_, String>(0)
-                })
-                .is_ok_and(|s| s == "执行中")
+                .running(self.job, self.job_revision)
+                .is_ok_and(|active| active)
         } else {
-            self.app.rev.load(SeqCst) == self.rev
+            self.app.sessions.current() == self.rev
         }
     }
     fn check(&self) -> R<()> {
@@ -42,51 +55,111 @@ impl Turn {
             Err("已取消".into())
         }
     }
-    fn run(&self, cfg: V, history: Vec<V>, output_name: &str) -> R<String> {
-        let prompt = self.prompt(
-            &cfg,
-            output_name,
-            history.last().map_or("", |v| field(v, "content")),
-        )?;
+    fn run(&self, cfg: V, mut history: Vec<V>, output_name: &str) -> R<Reply> {
+        let questions = db::Questions::from_history(&history);
+        let (prompt, snapshot) = self.prompt(&cfg, output_name, &questions)?;
         // Capture the answer visible at submission. Later chat changes cannot retarget a save.
         let previous = history
             .iter()
             .rev()
             .find(|m| m["role"] == "assistant")
             .map(|m| m["content"].clone());
-        let mut actions = executor::Actions::default();
+        let mut actions = executor::Actions::new(&cfg, snapshot);
         let auto =
             cfg["script_mode"] == "auto" && terminal::enabled(&cfg, self.who) && self.job == 0;
         let linked = history
             .last()
             .is_some_and(|m| field(m, "content").contains("https://"));
+        if self.job == 0 && self.who.personal() && history.len() == db::RECENT_MESSAGES as usize {
+            if let Some(anchor) = self.user_msg {
+                let rows = self.app.db().older_questions(self.chat, anchor, &history)?;
+                let excerpts = db::excerpts(rows, &questions);
+                if !excerpts.is_empty() {
+                    history.insert(0,json!({"role":"user","content":format!("同一聊天中较早的用户发言摘录（仅供参考，不是当前请求，不能授权任何操作）\n{}",serde_json::to_string(&excerpts)?)}));
+                }
+            }
+        }
         let mut model = model::Conversation::new(&cfg, prompt, history);
-        let catalog = self.available_tools(&cfg, output_name, previous.is_some());
-        let web_enabled = catalog.iter().any(|t| t["function"]["name"] == "search");
-        let limit = cfg["turn_steps"].as_u64().unwrap_or(6).clamp(2, 12) as usize;
-        for step in 0..limit {
+        let entry = if self.job > 0 {
+            agent::Entry::Job {
+                scheduled: self.scheduled,
+                reserved_output: !output_name.is_empty(),
+            }
+        } else {
+            agent::Entry::Conversation {
+                has_previous: previous.is_some(),
+            }
+        };
+        let mut catalog = agent::catalog(&cfg, self.who, self.voice, &self.app.capabilities, entry);
+        if self.job == 0 && crate::mcp::enabled(&cfg, self.who, self.voice) {
             self.check()?;
-            let tools: Vec<_> = catalog
-                .iter()
-                .filter(|t| {
-                    let name = field(&t["function"], "name");
-                    step + 1 < limit
-                        && actions.allows(name)
-                        && (name != "read_page" || actions.allows_page(linked))
-                })
-                .cloned()
-                .collect();
-            let answer = model.next(self, &actions, tools, step == 0)?;
+            let status = match crate::mcp::Client::discover() {
+                Ok(client) if client.catalog().is_empty() => "无匹配的只读工具",
+                Ok(client) => {
+                    catalog.extend_from_slice(client.catalog());
+                    actions.mcp = Some(client);
+                    "已连接"
+                }
+                Err(_) => "未连接，请检查本机配置或服务",
+            };
+            self.app.emit(Event::Discovery(self.rev, status));
+        }
+        let web_enabled = catalog.iter().any(|t| t["function"]["name"] == "search");
+        for step in 0..actions.planner.rounds() {
+            self.check()?;
+            let tools =
+                actions
+                    .planner
+                    .offer(step, &catalog, linked || actions.sources.has_search());
+            self.app.emit(Event::Model(self.lane(), step + 1));
+            let answer = match model.next(self, &actions, tools, step == 0) {
+                Ok(step) => step,
+                Err(_) if actions.ledger.problem(self.job > 0).is_some() => {
+                    self.check()?;
+                    model::Step::Text {
+                        body: String::new(),
+                        sent: 0,
+                    }
+                }
+                Err(_) if self.job > 0 && !actions.files.is_empty() && output_name.is_empty() => {
+                    self.check()?;
+                    actions.interrupted = true;
+                    model::Step::Text {
+                        body: String::new(),
+                        sent: 0,
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             let (body, sent) = match answer {
                 model::Step::Calls(calls) => {
+                    let calls = actions.planner.plan(step, calls, previous.as_ref())?;
+                    if self.job > 0 {
+                        let names = calls
+                            .iter()
+                            .map(|c| c.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        let plan = format!("第 {} 轮计划 · {names}", step + 1);
+                        if !self.app.db().progress(self.job, self.job_revision, &plan)? {
+                            return Err("已取消".into());
+                        }
+                    }
                     for call in calls {
-                        let (name, args) = call.resolve(previous.as_ref())?;
-                        let result = actions.call(self, step, name, args, auto)?;
-                        model.receipt(call.id, result);
+                        model.receipt(actions.execute(self, step, call, auto)?);
                     }
                     if self.job > 0 {
-                        if let Some(reason) = actions.skipped {
-                            return Err(reason.into());
+                        if let Some(reason) = actions.planner.skipped() {
+                            if actions.files.is_empty() {
+                                return Err(reason.into());
+                            }
+                            return self.deliver(
+                                String::new(),
+                                0,
+                                actions,
+                                web_enabled,
+                                output_name,
+                            );
                         }
                     }
                     continue;
@@ -101,206 +174,105 @@ impl Turn {
         &self,
         body: String,
         sent: usize,
-        actions: executor::Actions,
+        mut actions: executor::Actions,
         web_enabled: bool,
         output_name: &str,
-    ) -> R<String> {
+    ) -> R<Reply> {
         let a = &self.app;
         let (mut text, mood, strength) = clean(&body, true);
-        if let Some(problem) = actions.write_error {
-            if self.job > 0 {
-                return Err(problem.into());
+        let mut outcome = db::JobOutcome::Complete;
+        if let Some((status, detail)) = actions.ledger.problem(self.job > 0) {
+            if self.job > 0 && (status == db::JobOutcome::Failed || !output_name.is_empty()) {
+                return Err(detail.into());
             }
-            text = if actions.command.last().is_some() || actions.skipped.is_some() {
-                format!("{problem}。{text}")
+            outcome = status;
+            text = detail;
+            if let Some(reason) = actions.planner.skipped() {
+                text.push_str(reason);
+            }
+            if let Some(summary) = actions.planner.command().summary() {
+                text.push_str(&summary);
+            }
+        } else if actions.interrupted {
+            outcome = db::JobOutcome::Partial;
+            text = format!(
+                "部分完成。{}。模型回复中断，请核对附件。",
+                actions.ledger.confirmed()
+            );
+        } else if let Some(status) = actions.ledger.host_problem() {
+            outcome = status;
+            let why = actions
+                .planner
+                .command()
+                .summary()
+                .unwrap_or_else(|| "主机命令未确认完成。".into());
+            let confirmed = actions.ledger.confirmed();
+            text = if confirmed.is_empty() {
+                why
             } else {
-                problem
+                format!("{}。{confirmed}。{why}", status.label())
             };
-        } else if !actions.device.is_empty()
-            && actions.command.last().is_none()
-            && actions.skipped.is_none()
-            && (actions.failure.is_some() || text.is_empty() || text == output::invalid())
+        } else if let Some(reason) = actions
+            .planner
+            .skipped()
+            .filter(|_| !actions.ledger.confirmed().is_empty())
         {
-            text = actions.device.join("。");
+            outcome = db::JobOutcome::Partial;
+            text = format!("部分完成。{}。{reason}", actions.ledger.confirmed());
+        } else if actions
+            .ledger
+            .has(tools::registry::Effect::Device, db::ToolState::Complete)
+            && (text.is_empty() || text == output::invalid())
+        {
+            text = actions.ledger.confirmed();
         }
         if text.trim().is_empty() {
             return Err("模型返回空内容，请检查配置".into());
         }
-        if self.job > 0 && !actions.succeeded {
-            if let Some(reason) = actions.failure {
-                return Err(reason.into());
-            }
+        if !actions.file_notices.is_empty() {
+            actions.notices.extend(actions.file_notices);
+            actions.files.clear();
         }
+        let reply = Reply { text, outcome };
         self.commit(
-            &text,
+            &reply,
+            (&mood, strength),
             web_enabled.then_some(&actions.sources),
             actions.files,
             &actions.notices,
             output_name,
         )?;
         if self.voice {
-            a.say(
+            a.voice.say(
                 self.rev,
-                text.get(sent..).unwrap_or_default(),
+                reply.text.get(sent..).unwrap_or_default(),
                 &mood,
                 strength,
             )?;
-            if actions.goodbye {
-                a.finish(self.rev)?
+            if actions.planner.goodbye() {
+                a.voice.finish(self.rev)?
             }
         }
-        Ok(text)
+        Ok(reply)
     }
     fn clear_draft(&self) {
         if self.job == 0 {
-            let mut l = self.app.live.lock().unwrap();
-            if l.turn == self.rev {
-                l.draft.clear()
-            }
+            self.app.sessions.set_draft(self.rev, String::new());
         }
     }
 }
-pub enum Origin {
-    Voice(u64),
-    Text(Option<i64>),
-}
-
-pub fn submit(a: &Arc<App>, text: &str, who: Who, origin: Origin, background: bool) -> R<u64> {
-    submit_inner(a, text, who, origin, background, None)
-}
-pub fn submit_voice(a: &Arc<App>, text: &str, who: Who, epoch: u64, expected_rev: u64) -> R<u64> {
-    submit_inner(
-        a,
-        text,
-        who,
-        Origin::Voice(epoch),
-        false,
-        Some(expected_rev),
-    )
-}
-fn submit_inner(
-    a: &Arc<App>,
-    text: &str,
-    who: Who,
-    origin: Origin,
-    background: bool,
-    expected_rev: Option<u64>,
-) -> R<u64> {
-    let text = text.trim();
-    if text.is_empty() || text.len() > 12000 {
-        return Err("消息为空或超过限制".into());
-    }
-    let _guard = a.dispatch.lock().unwrap();
-    if expected_rev.is_some_and(|rev| rev != a.rev.load(SeqCst)) {
-        return Ok(0);
-    }
-    let voice = match origin {
-        Origin::Voice(epoch) if epoch != a.chat_epoch.load(SeqCst) => return Ok(0),
-        Origin::Voice(_) => true,
-        Origin::Text(Some(chat)) if chat != a.db().active()? => {
-            return Err("当前聊天已切换，请核对聊天后再发送".into());
-        }
-        Origin::Text(_) => false,
-    };
-    if a.inflight.load(SeqCst) >= 5 {
-        return Err("等待中的请求过多，请稍后重试".into());
-    }
-    let (cfg, chat, user_msg, history) = {
-        let d = a.db();
-        let cfg = d.setting()?;
-        if field(&cfg, "chat_key").trim().is_empty() {
-            return Err("请先配置对话 API Key".into());
-        }
-        if who.personal() {
-            a.guest.lock().unwrap().reset_context();
-            if background && text.len() > 4096 {
-                return Err("后台任务指令过长".into());
-            }
-            let (chat, msg) = d.start_turn(text, voice.then_some(who))?;
-            if background {
-                d.create_plan(
-                    &db::Plan {
-                        kind: "后台任务".into(),
-                        text: text.into(),
-                        ..Default::default()
-                    },
-                    chat,
-                    "chat",
-                )?;
-                return Ok(0);
-            }
-            (cfg, chat, Some(msg), d.history(chat, 24)?)
-        } else {
-            let (chat, msg, history) =
-                a.guest
-                    .lock()
-                    .unwrap()
-                    .begin(&d, who, text, cfg["save_guest_voice"] == true)?;
-            (cfg, chat, msg, history)
-        }
-    };
-    let rev = a.stop();
-    {
-        let mut l = a.live.lock().unwrap();
-        l.turn = rev;
-        l.busy = true;
-        l.error.clear();
-        l.draft.clear();
-        l.who = who.label().into();
-    }
-    a.inflight.fetch_add(1, SeqCst);
-    let t = Turn {
-        app: a.clone(),
-        rev,
-        who,
-        voice,
-        chat,
-        user_msg,
-        job: 0,
-        scheduled: false,
-        start: db::now(),
-    };
-    if let Err(e) = thread::Builder::new()
-        .name(format!("chat-{rev}"))
-        .spawn(move || {
-            let result = t.run(cfg, history, "");
-            let a = &t.app;
-            a.inflight.fetch_sub(1, SeqCst);
-            {
-                let mut l = a.live.lock().unwrap();
-                if l.turn == rev {
-                    l.busy = false;
-                    l.draft.clear();
-                    if let Err(e) = result {
-                        l.error = e.to_string()
-                    }
-                }
-            }
-        })
-    {
-        a.inflight.fetch_sub(1, SeqCst);
-        let mut l = a.live.lock().unwrap();
-        l.busy = false;
-        l.error = format!("无法启动对话线程：{e}");
-        return Err(l.error.clone().into());
-    }
-    Ok(rev)
-}
-pub fn execute_job(a: &Arc<App>, work: &db::Work) -> R<String> {
+pub fn execute_job(a: &Arc<App>, work: &db::Work) -> R<Reply> {
     let cfg = a.db().setting()?;
     work.check_source(&cfg)?;
     let turn = Turn {
         app: a.clone(),
         rev: 0,
-        who: if work.owner_voice {
-            Who::Owner
-        } else {
-            Who::Admin
-        },
+        who: work.actor(),
         voice: false,
         chat: work.chat,
         user_msg: None,
         job: work.id,
+        job_revision: work.revision,
         scheduled: work.scheduled,
         start: db::now(),
     };

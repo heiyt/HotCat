@@ -7,9 +7,9 @@ const groups=[
  ['语音合成',{tts_url:'合成接口',tts_model:'合成模型',speaker:'音色 ID',tts_key:'API Key'},'classic'],
  ['声纹与身份',{identity:'身份判断'},'classic'],
  ['对话模型',{chat_url:'对话接口',model:'模型名',chat_key:'API Key',turn_steps:'每轮模型步数上限'}],
- ['角色与记忆',{name:'机器人名称',persona:'性格和语气',auto_memory:'允许自动记忆'}],
- ['系统与通知',{tools:'启用工具调用',volume:'允许音量、静音和亮度控制',notify:'待唤醒时语音通知',serial:'串口（留空模拟）'}],
- ['终端工具',{execution:'执行权限',host_review:'允许申请主机命令'}],
+ ['角色与记忆',{name:'机器人名称',persona:'性格和语气',reply_style:'主人对话风格',tone_continuity:'延续本次聊天的表达情绪',auto_memory:'允许自动记忆'}],
+ ['系统与通知',{tools:'启用工具调用',volume:'允许音量、静音和亮度控制',notify:'待唤醒时语音通知',proactive:'空闲时主动跟进目标',quiet_start:'免打扰开始（设备本地时间 0–23 时）',quiet_end:'免打扰结束（同一时刻为关闭）',serial:'串口（留空模拟）'}],
+ ['终端工具',{execution:'执行权限',host_review:'允许申请主机命令',mcp:'本机 MCP 只读查询'}],
  ['文件与联网',{files:'启用工作区和文字读写',voice_create:'允许主人语音新建文件',voice_read:'允许主人语音读取已有文件',edit:'允许修改与移入回收区',web:'联网搜索和读取公开网页',guest_search:'允许访客语音搜索公开资料',search_url:'自定义搜索地址（留空使用必应）'}]
 ];
 // The first field of each group is also its stable navigation key.
@@ -52,6 +52,9 @@ function refreshSummaries(form){
  for(const [control,text] of choices)control.closest('details').querySelector('summary small').textContent=text;
 }
 const hints={
+ proactive:'按任务中心设置的时间跟进，避开免打扰和对话，每 15 分钟最多提示一次。不会自行执行任务。',
+ mcp:'需在服务端配置本机白名单。仅主人文字聊天可用，查询结果会提交给对话模型。',
+ tone_continuity:'仅限主人当前聊天。强度会在十分钟内衰减，切换聊天、访客接入或重启后清空。',
  turn_steps:'2 到 12，默认 6。最后一步用于回答，每步可能产生模型费用。格式异常时最多额外重试一次。',
  execution:'需开启工具调用和工作区。自动模式允许已登录文字和授权主人语音读取工作区快照、生成文件并运行离线 Python，输出将发给模型。确认模式可在聊天中审核源码。',
  host_review:'仅在确认或自动模式生效。每条命令需网页确认或主人声纹加六位码确认。声纹可能误识别。它将以服务账号在真实系统执行，可能读取私人文件、联网或删改资料。输出会发给模型。',
@@ -88,6 +91,7 @@ function makePrefs(c){
  const expanded=f.querySelector('details[open]')?.dataset.key;
  f.replaceChildren();
  const choices={
+  reply_style:[['natural','按角色设定'],['brief','简洁直接'],['gentle','温和耐心'],['lively','活泼俏皮']],
   execution:[['off','关闭'],['read','只读查询'],['review','隔离运行 · 逐次确认'],['auto','隔离运行 · 自动执行']],
   engine:[['classic','经典模式'],['seeduplex','纯豆包 · 实时语音']],
   seed_voice:seedVoices,
@@ -126,7 +130,7 @@ function makePrefs(c){
   if(key==='identity')g.append(identity);
   f.append(panel);
  }
- const bar=elem('footer',''),hint=elem('small','保存会重载语音，更改接口需重填密钥。');
+ const bar=elem('footer',''),hint=elem('small','更改语音引擎会结束通话，更改接口需重填密钥。');
  bar.append(hint,elem('button','保存设置','accent'));f.append(bar);
  refreshMode(f);
  $('collapsePrefs').disabled=!f.querySelector('details[open]');

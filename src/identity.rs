@@ -5,9 +5,15 @@ pub enum Who {
     Admin,
     Owner,
     Guest,
-    Unknown,
 }
 impl Who {
+    // Normalize legacy labels for display only. Permission checks use Who.
+    pub fn display_label(stored: &str) -> &str {
+        match stored {
+            "未确认" => Self::Guest.label(),
+            other => other,
+        }
+    }
     pub fn personal(self) -> bool {
         matches!(self, Self::Owner | Self::Admin)
     }
@@ -15,37 +21,43 @@ impl Who {
         match self {
             Self::Owner => "主人",
             Self::Guest => "访客",
-            Self::Unknown => "未确认",
             Self::Admin => "本机",
         }
     }
 }
-fn decide(frames: usize, score: f32) -> Who {
-    if frames < 45 || !score.is_finite() {
-        Who::Unknown
-    } else if score >= 0.48 {
+const MIN_SAMPLES: usize = 45 * 320;
+
+fn decide(samples: usize, score: f32) -> Who {
+    if samples >= MIN_SAMPLES && score.is_finite() && score >= 0.48 {
         Who::Owner
-    } else if score < 0.28 {
-        Who::Guest
     } else {
-        Who::Unknown
+        Who::Guest
     }
 }
+
 pub fn classify(cfg: &V, net: &Option<Speaker>, sample: &[i16]) -> R<Who> {
-    if cfg["identity"] == "open" {
+    if cfg["identity"] == "open" || sample.len() < MIN_SAMPLES {
         return Ok(Who::Guest);
     }
-    if sample.len() < 14400 {
-        return Ok(Who::Unknown);
-    }
     let model = net.as_ref().ok_or("未加载声纹")?;
-    Ok(decide(sample.len() / 320, model.similarity(sample)?))
+    Ok(decide(sample.len(), model.similarity(sample)?))
 }
+
+#[cfg(test)]
+pub fn short_voice() -> Who {
+    classify(&json!({"identity":"identify"}), &None, &[0; 320]).unwrap()
+}
+
 #[test]
 fn short_unknown() {
-    assert_eq!(decide(5, 0.9), Who::Unknown);
-    assert_eq!(decide(80, 0.36), Who::Unknown);
-    assert_eq!(decide(70, 0.8), Who::Owner);
-    assert!(!decide(100, 0.13).personal());
-    assert!(!Who::Unknown.personal());
+    assert_eq!(decide(5 * 320, 0.9), Who::Guest);
+    assert_eq!(decide(80 * 320, 0.36), Who::Guest);
+    assert_eq!(decide(70 * 320, 0.8), Who::Owner);
+    assert!(!decide(100 * 320, 0.13).personal());
+    assert!(!short_voice().personal());
+    assert_eq!(decide(MIN_SAMPLES - 1, 1.0), Who::Guest);
+    assert_eq!(decide(MIN_SAMPLES, 0.48), Who::Owner);
+    for score in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.479] {
+        assert_eq!(decide(MIN_SAMPLES, score), Who::Guest);
+    }
 }

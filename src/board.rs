@@ -12,53 +12,70 @@ fn clear_link(live: &Mutex<Live>, label: String, online: Option<bool>) {
     l.telemetry = V::Null;
 }
 
-pub fn spawn(a: Arc<App>) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        while !a.stop_service.load(SeqCst) {
-            let version = a.settings.load(SeqCst);
-            let path = a.db().setting().map(|cfg| field(&cfg, "serial").to_owned());
-            match path {
-                Err(_) => clear_link(&a.live, "读取串口设置失败".into(), None),
-                Ok(path) if path.is_empty() => {
-                    clear_link(&a.live, "模拟".into(), None);
-                }
-                Ok(path) => {
-                    if let Err(e) = connected(&a, &path, version) {
-                        clear_link(&a.live, format!("未连接 · {e}"), Some(false));
-                    }
-                }
-            }
-            thread::park_timeout(Duration::from_secs(2));
-        }
-    })
+mod protocol;
+use protocol::Link;
+
+// Only the port selection, live display, shutdown flag and invalidation signal
+// cross this boundary. The controller cannot read chat, credentials or tools.
+#[derive(Default)]
+pub struct Manager {
+    pub epoch: AtomicU64,
+    path: Mutex<String>,
 }
-fn connected(a: &App, path: &str, mut version: u64) -> R<()> {
-    if !(path.starts_with("/dev/ttyUSB") || path.starts_with("/dev/ttyACM"))
-        || path[5..].contains('/')
-    {
-        return Err("请指定 USB 串口".into());
+impl Manager {
+    pub fn configure(&self, path: &str) {
+        *self.path.lock().unwrap() = path.into();
+        self.epoch.fetch_add(1, SeqCst);
+    }
+    pub fn spawn(
+        self: Arc<Self>,
+        live: Arc<Mutex<Live>>,
+        stop: Arc<AtomicBool>,
+        events: Arc<events::Bus>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut previous = None;
+            while !stop.load(SeqCst) {
+                let version = self.epoch.load(SeqCst);
+                let path = self.path.lock().unwrap().clone();
+                let mut signal = || {
+                    let l = live.lock().unwrap();
+                    let state = (l.board.clone(), l.telemetry.clone());
+                    if previous.as_ref() != Some(&state) {
+                        previous = Some(state);
+                        events.signal();
+                    }
+                };
+                if path.is_empty() {
+                    clear_link(&live, "模拟".into(), None);
+                } else if let Err(e) = connected(&live, &path, || {
+                    signal();
+                    !stop.load(SeqCst) && version == self.epoch.load(SeqCst)
+                }) {
+                    clear_link(&live, format!("未连接 · {e}"), Some(false));
+                }
+                signal();
+                thread::park_timeout(Duration::from_secs(2));
+            }
+        })
+    }
+}
+fn connected(live: &Mutex<Live>, path: &str, running: impl FnMut() -> bool) -> R<()> {
+    let number = path
+        .strip_prefix("/dev/ttyUSB")
+        .or_else(|| path.strip_prefix("/dev/ttyACM"));
+    if !number.is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())) {
+        return Err("请指定 USB 串口编号".into());
     }
     let mut dev = serialport::new(path, 115200)
         .timeout(Duration::from_millis(6))
         .open()?;
-    exchange(&a.live, &mut *dev, || {
-        if a.stop_service.load(SeqCst) {
-            return false;
-        }
-        let current = a.settings.load(SeqCst);
-        if current == version {
-            return true;
-        }
-        // Voice activation and other unrelated settings must not reset the MCU.
-        version = current;
-        a.db()
-            .setting()
-            .is_ok_and(|cfg| field(&cfg, "serial") == path)
-    })
+    exchange(live, &mut *dev, running)
 }
+
 fn exchange(
     live: &Mutex<Live>,
-    dev: &mut dyn serialport::SerialPort,
+    dev: &mut (impl std::io::Read + std::io::Write + ?Sized),
     running: impl FnMut() -> bool,
 ) -> R<()> {
     let result = session(live, dev, running);
@@ -72,79 +89,9 @@ fn exchange(
     Ok(())
 }
 
-struct Link {
-    ready: bool,
-    last_ack: Instant,
-    power_at: Option<Instant>,
-}
-
-impl Link {
-    fn new(live: &Mutex<Live>) -> Self {
-        let mut l = live.lock().unwrap();
-        l.board = "等待控制板回应".into();
-        if l.board_online == Some(true) {
-            l.board_online = None;
-        }
-        l.telemetry = V::Null;
-        Self {
-            ready: false,
-            last_ack: Instant::now(),
-            power_at: None,
-        }
-    }
-
-    fn check(&mut self, live: &Mutex<Live>, now: Instant) -> R<()> {
-        if now.duration_since(self.last_ack) > HEARTBEAT_LIMIT {
-            return Err("控制板心跳超时".into());
-        }
-        // Heartbeats do not extend the lifetime of an old power measurement.
-        if self
-            .power_at
-            .is_some_and(|at| now.duration_since(at) >= POWER_LIFETIME)
-        {
-            live.lock().unwrap().telemetry = V::Null;
-            self.power_at = None;
-        }
-        Ok(())
-    }
-
-    fn receive(&mut self, live: &Mutex<Live>, packet: &V) -> R<()> {
-        let measurement = match field(packet, "type") {
-            "hello" if packet["v"] == 1 => None,
-            "hello" => return Err("控制板协议版本不匹配".into()),
-            "heartbeat" if self.ready => None,
-            "power" if self.ready => {
-                let amps = packet["amps"]
-                    .as_f64()
-                    .filter(|v| *v >= 0. && (*v * 1000.).is_finite());
-                let watts = packet["watts"]
-                    .as_f64()
-                    .filter(|v| *v >= 0. && v.is_finite());
-                if amps.is_none() && watts.is_none() {
-                    return Ok(());
-                }
-                Some(json!({"amps":amps,"watts":watts,"at":db::now()}))
-            }
-            _ => return Ok(()),
-        };
-        self.last_ack = Instant::now();
-        if !self.ready {
-            self.ready = true;
-            let mut l = live.lock().unwrap();
-            l.board = "已连接".into();
-            l.board_online = Some(true);
-        }
-        if let Some(power) = measurement {
-            self.power_at = Some(self.last_ack);
-            live.lock().unwrap().telemetry = power;
-        }
-        Ok(())
-    }
-}
-
 fn session(
     live: &Mutex<Live>,
-    dev: &mut dyn serialport::SerialPort,
+    dev: &mut (impl std::io::Read + std::io::Write + ?Sized),
     mut running: impl FnMut() -> bool,
 ) -> R<()> {
     let mut line = Vec::new();
@@ -159,10 +106,7 @@ fn session(
             writeln!(dev, "{}", json!({"type":"hello","v":1}))?;
         }
         if link.ready {
-            let pkt = {
-                let l = live.lock().unwrap();
-                json!({"type":"pose","seq":seq,"play":l.turn,"talk":l.speaking,"active":l.active,"emotion":l.emotion,"strength":l.strength,"mouth":l.mouth})
-            };
+            let pkt = protocol::pose(&live.lock().unwrap(), seq);
             writeln!(dev, "{pkt}")?;
         }
         seq += 1;

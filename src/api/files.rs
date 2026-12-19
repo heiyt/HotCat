@@ -38,6 +38,18 @@ pub(super) fn request(a: &App, op: &str, x: &V) -> R<V> {
     drop(db);
     let _guard = a.file_lock.lock().unwrap();
     match op {
+        "versions" => {
+            let p = a.files.join(".versions");
+            Ok(json!(if p.try_exists()? {
+                workspace::list(&p)?
+            } else {
+                vec![]
+            }))
+        }
+        "restore" => {
+            workspace::restore(&a.files, field(x, "version"), name)?;
+            Ok(json!({"ok":true}))
+        }
         "file_catalog" => Ok(V::Array(workspace::catalog(&a.files)?)),
         "file_preview" => {
             let body = workspace::attachment(&a.files, name)?;

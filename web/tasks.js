@@ -3,10 +3,18 @@ const jobFilters={
  '全部':()=>true,
  '进行中':j=>['执行中','应用中','取消中'].includes(j.status)||(j.kind==='后台任务'&&j.status==='等待中'),
  '计划':j=>j.kind!=='后台任务'&&['等待中','已暂停'].includes(j.status),
- '已结束':j=>['完成','已到时','失败','已取消','待核实'].includes(j.status)
+ '已结束':j=>['完成','部分完成','已到时','失败','已取消','待核实'].includes(j.status)
 };
 let jobFilter='全部',jobsKey='',logId=0,logKey='';
 function initTasks(){
+ $('goalForm').onsubmit=async e=>{
+  e.preventDefault();
+  const form=e.target,values=new FormData(form),submit=form.querySelector('button');
+  submit.disabled=true;
+  try{
+   if(await act('add_goal',{text:values.get('title'),next:values.get('next'),delay:Number(values.get('delay')),job:values.get('job')}))form.reset();
+  }finally{submit.disabled=false}
+ };
  for(const label of Object.keys(jobFilters)){
   const b=btn(label,()=>{jobFilter=label;renderJobs(data?.jobs||[])});
   b.dataset.filter=label;
@@ -42,7 +50,9 @@ function jobSummary(j){
   const action=op||(j.run_model?' · 交给模型处理':' · 提醒');
   if(j.rule?.event)return (events[j.rule.event]||'未知事件')+action;
   const [name,unit]=metrics[j.rule?.metric||'cpu'];
-  return name+' '+(j.rule?.comparison==='lte'?'≤':'≥')+' '+j.threshold+' '+unit+action;
+  const second=j.rule?.second;
+  const extra=second?(j.rule.any?' 或 ':' 且 ')+metrics[second.metric][0]+(second.comparison==='lte'?'≤':'≥')+second.threshold+metrics[second.metric][1]:'';
+  return name+' '+(j.rule?.comparison==='lte'?'≤':'≥')+' '+j.threshold+' '+unit+extra+(j.rule?.hold?' 持续 '+j.rule.hold+' 秒':'')+action;
  }
  if(!j.due)return '立即执行'+(j.readout?' · 朗读摘要':'');
  const label=['已暂停','等待中'].includes(j.status)?'下次 ':'计划 ';
@@ -51,10 +61,45 @@ function jobSummary(j){
 function jobDetail(str){
  return str.replace(/^(步骤 \d+ · )(\w+)$/,(_,prefix,n)=>prefix+({system_info:'读取设备状态',telemetry:'读取控制板',search:'联网搜索',read_page:'阅读网页',save_file:'保存文件',list_files:'列出文件',read_file:'读取文件'}[n]||n));
 }
+function renderGoals(goals,jobs){
+ const due=goals.filter(g=>g.state==='待跟进').length;
+ $('goalSummary').textContent='长期目标 · '+goals.filter(g=>g.state!=='已完成').length+' 个进行中'+(due?' · '+due+' 个待跟进':'');
+ $('goalHelp').textContent=(data.settings.proactive?'已开启空闲跟进，关联的后台任务结束后才会提醒。':'主动跟进已关闭，可在设置的“系统与通知”中开启。')+' 相关目标可用于主人对话，不会自动执行。';
+ const select=$('goalForm').elements.namedItem('job'),chosen=select.value;
+ select.replaceChildren(new Option('不关联',''));
+ for(const j of jobs.filter(j=>j.kind==='后台任务')){
+  select.add(new Option((j.title||j.text).slice(0,48)+' · '+j.status,j.id,false,j.id===chosen));
+ }
+ const list=$('goalList');
+ list.replaceChildren();
+ for(const g of goals){
+  const entry=elem('div','','box job');
+  entry.append(elem('strong',g.title),elem('small',g.state+(g.state==='进行中'?' · '+new Date(g.due*1000).toLocaleString():'')));
+  if(g.job)entry.append(elem('small','关联任务 · '+g.job+' · '+g.status));
+  if(g.suggestion)entry.append(elem('p',g.suggestion,'jobText'));
+  entry.append(elem('p','下一步 · '+g.next,'jobText'));
+  const actions=elem('div','','row jobActions'),change=action=>act('goal_action',{id:g.id,rev:g.rev,action});
+  if(g.state!=='已完成')actions.append(btn('完成',()=>change('done')),btn('一天后跟进',()=>change('day')),btn('一周后跟进',()=>change('week')));
+  actions.append(btn('删除',()=>{if(confirm('删除目标「'+g.title+'」？关联任务会保留。'))change('delete')}));
+  entry.append(actions);
+  list.append(entry);
+ }
+}
 function renderJobs(jobs){
- const key=JSON.stringify([jobs,jobFilter,data.settings.files]);
+ const key=JSON.stringify([data.goals,data.settings.proactive,jobs,jobFilter,data.settings.files,data.settings.tools,data.inbox]);
  if(key===jobsKey)return;
  jobsKey=key;
+ renderGoals(data.goals||[],jobs);
+ const inbox=$('taskInbox'),notices=data.inbox||[];
+ inbox.hidden=!notices.length;
+ inbox.replaceChildren();
+ if(notices.length)inbox.append(elem('strong','未读通知'));
+ for(const n of notices){
+  const row=elem('div','','row');
+  const label=n.kind+(n.count>1?' × '+n.count:'')+' · '+new Date(n.at*1000).toLocaleString();
+  row.append(elem('small',label),btn('标为已读',()=>act('ack_notice',{token:n.token})));
+  inbox.append(row,elem('p',n.text,'jobText'));
+ }
  if(logId){
   const current=jobs.find(j=>j.id===logId);
   if(current)showLog(current);else $('jobLog').close();
@@ -80,7 +125,7 @@ function renderJobs(jobs){
   const status=unavailable&&j.status==='等待中'?'工作区关闭':j.status==='等待中'?(isCondition(j)?'监控中':running?'排队中':'待触发'):j.status;
   const box=elem('div','','box job');
   const meta=elem('div','','row');
-  const fault=unavailable||['失败','待核实'].includes(j.status)||/^(失败|未检测)/.test(j.detail||'');
+  const fault=unavailable||['失败','部分完成','待核实'].includes(j.status)||/^(失败|未检测)/.test(j.detail||'');
   meta.append(elem('span',status,fault?'jobFault':plan||running?'jobActive':''),elem('small',jobKind(j)));
   box.append(meta,elem('strong',title),elem('small',jobSummary(j)));
   if(j.detail)box.append(elem('p',jobDetail(j.detail),'jobText'));
@@ -89,6 +134,11 @@ function renderJobs(jobs){
   const actions=elem('div','','row jobActions');
   const payload={id:j.id,rev:j.rev};
   actions.append(btn('详情',()=>showLog(j)));
+  if(j.recoverable&&data.settings.files&&data.settings.tools){
+   actions.append(btn('恢复文档',()=>{
+    if(confirm('核对工作区里的「'+j.output_name+'」？缺失时会用已生成的正文重新创建，同名不同内容会停止。不会重新调用模型或运行工具。'))act('recover_document',payload);
+   }));
+  }
   if(!running)actions.append(btn(plan?'编辑':'改名',()=>openJob(j)));
   if(plan||(j.status==='待核实'&&(j.period>0||isCondition(j)))){
    const resume=j.status!=='等待中';
@@ -156,7 +206,26 @@ function openJob(j){
  }
  f.metric.value=j?.rule?.event||j?.rule?.metric||'cpu';
  f.comparison.value=j?.rule?.comparison||'gte';
+ const second=j?.rule?.second;
+ f.metric2.replaceChildren(...Object.entries(metrics).map(([id,[label,unit]])=>new Option(label+'（'+unit+'）',id)));
+ f.metric2.value=second?.metric||'memory';
+ f.comparison2.value=second?.comparison||'gte';
+ f.combine.value=second?(j.rule.any?'any':'all'):'';
+ f.hold.value=j?.rule?.hold||0;
+ function secondChanged(){
+  const [, ,max,initial]=metrics[f.metric2.value];
+  f.threshold2.max=max;f.threshold2.value=initial;
+ }
+ secondChanged();if(second)f.threshold2.value=second.threshold;
+ f.metric2.onchange=secondChanged;
+ function combination(){
+  const event=!!events[f.metric.value];
+  $('combinedRow').hidden=f.hold.disabled=f.combine.disabled=event;
+  $('secondRow').hidden=f.metric2.disabled=f.comparison2.disabled=f.threshold2.disabled=event||!f.combine.value;
+ }
+ f.combine.onchange=combination;
  function metricChanged(){
+  combination();
   const event=!!events[f.metric.value];
   $('thresholdRow').hidden=f.threshold.disabled=f.comparison.disabled=event;
   if(event)return;
@@ -242,6 +311,11 @@ function openJob(j){
    else{
     payload.rule={metric:f.metric.value,comparison:f.comparison.value};
     payload.threshold=Number(f.threshold.value);
+    if(f.combine.value||Number(f.hold.value))payload.rule.hold=Number(f.hold.value);
+    if(f.combine.value){
+     payload.rule.any=f.combine.value==='any';
+     payload.rule.second={metric:f.metric2.value,comparison:f.comparison2.value,threshold:Number(f.threshold2.value)};
+    }
    }
   }
   if(!f.readout.disabled)payload.readout=f.readout.checked;

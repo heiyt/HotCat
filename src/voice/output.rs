@@ -5,7 +5,6 @@ use super::*;
 use std::sync::Condvar;
 
 const MAX_BYTES: usize = 6 * 64_000; // Six model steps, each limited to 64 KB.
-const MAX_NOTICES: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct SpeechQueue {
@@ -18,21 +17,19 @@ struct State {
     waiting: VecDeque<Speech>,
     bytes: usize,
     ready: VecDeque<Clip>,
-    notices: VecDeque<String>,
-    notifying: bool,
-}
-
-pub(crate) fn notifications_enabled(c: &V) -> bool {
-    c["voice"] == true
-        && c["engine"] != "seeduplex"
-        && c["notify"] == true
-        && !field(c, "tts_key").trim().is_empty()
+    failed: Option<u64>,
+    segment: usize,
 }
 
 impl State {
-    fn append(&mut self, a: &App, rev: u64, text: &str, mood: &str, strength: u8) -> R<()> {
-        if a.rev.load(SeqCst) != rev {
+    fn append(&mut self, a: &Runtime, rev: u64, text: &str, mood: &str, strength: u8) -> R<()> {
+        if a.turn.get() != rev {
             return Err("已取消".into());
+        }
+        // A failed segment must not cause the rest of a story to jump ahead.
+        // Keep accepting the model text so its full answer remains available.
+        if self.failed == Some(rev) {
+            return Ok(());
         }
         if self.bytes + text.len() > MAX_BYTES {
             return Err("待朗读内容过长".into());
@@ -66,7 +63,7 @@ impl State {
     }
 }
 
-impl App {
+impl Runtime {
     pub(crate) fn say(&self, rev: u64, text: &str, mood: &str, strength: u8) -> R<()> {
         let spoken = text.replace("**", "");
         let mut q = self.tts.state.lock().unwrap();
@@ -77,7 +74,7 @@ impl App {
 
     pub(crate) fn finish(&self, rev: u64) -> R<()> {
         let mut q = self.tts.state.lock().unwrap();
-        if self.rev.load(SeqCst) != rev {
+        if self.turn.get() != rev {
             return Err("已取消".into());
         }
         q.waiting.push_back(Speech {
@@ -90,70 +87,78 @@ impl App {
         self.tts.changed.notify_one();
         Ok(())
     }
-}
 
-impl SpeechQueue {
-    pub(crate) fn cancel(&self, a: &App) -> u64 {
-        let mut q = self.state.lock().unwrap();
-        let rev = a.rev.fetch_add(1, SeqCst) + 1;
+    pub(crate) fn cancel(&self, behavior: &behavior::Manager) {
+        let mut q = self.tts.state.lock().unwrap();
         q.waiting.clear();
         q.ready.clear();
         q.bytes = 0;
-        q.notifying = false;
-        a.unsaid.store(0, SeqCst);
-        rev
+        q.failed = None;
+        q.segment = 0;
+        self.unsaid.store(0, SeqCst);
+        behavior.interrupt();
     }
 
-    pub(crate) fn defer(&self, text: &str) -> R<()> {
-        let mut q = self.state.lock().unwrap();
-        if q.notices.len() >= MAX_NOTICES || text.len() > MAX_BYTES {
-            return Err("待播报通知过多，请查看任务记录".into());
-        }
-        if !text.trim().is_empty() {
-            q.notices.push_back(text.replace("**", ""));
-        }
-        Ok(())
-    }
-
-    pub(super) fn clear_notices(&self) {
-        self.state.lock().unwrap().notices.clear();
-    }
-
-    // Called only in standby with no playback. Keep a notice until playback
-    // finishes, so a new call during synthesis defers it instead of losing it.
-    pub(super) fn standby(&self, a: &App, rev: u64) {
-        let mut q = self.state.lock().unwrap();
-        if a.rev.load(SeqCst) != rev || a.unsaid.load(SeqCst) > 0 {
-            return;
-        }
-        if q.notifying {
-            q.notices.pop_front();
-            q.notifying = false;
-        }
-        if let Some(text) = q.notices.front().cloned() {
-            if q.append(a, rev, &text, "curious", 35).is_ok() {
-                q.notifying = true;
-                self.changed.notify_one();
+    // Standby is called by the sole playback consumer once PCM has drained.
+    // Never wait for dispatch or SQLite while holding the speech queue.
+    pub(crate) fn standby(&self, a: &App, rev: u64) {
+        let idle = || self.turn.get() == rev && self.pending() == 0;
+        {
+            let _q = self.tts.state.lock().unwrap();
+            if !idle() || !a.behavior.drained() {
+                return;
             }
         }
+        let _guard = a.dispatch.lock().unwrap();
+        if !idle() || a.sessions.busy() {
+            return;
+        }
+        let policy = {
+            let d = a.db();
+            d.setting().and_then(|c| behavior::may_notify(&d, &c))
+        };
+        if !matches!(policy, Ok(true)) {
+            a.behavior.clear();
+            if let Err(e) = policy {
+                a.error(e)
+            }
+            return;
+        }
+        let result = {
+            let mut q = self.tts.state.lock().unwrap();
+            if !idle() {
+                return;
+            }
+            a.behavior.start(|text| {
+                q.segment = 0;
+                q.failed = None;
+                q.append(self, rev, text, "curious", 35)?;
+                self.tts.changed.notify_one();
+                Ok(())
+            })
+        };
+        if let Err(e) = result {
+            a.error(e)
+        }
     }
 
-    pub(super) fn take(&self, a: &App) -> Option<Clip> {
-        let mut q = self.state.lock().unwrap();
+    pub(super) fn take(&self) -> Option<Clip> {
+        let mut q = self.tts.state.lock().unwrap();
         let clip = q.ready.pop_front()?;
-        a.unsaid.fetch_sub(1, SeqCst);
-        self.changed.notify_one();
+        self.unsaid.fetch_sub(1, SeqCst);
+        self.tts.changed.notify_one();
         Some(clip)
     }
 
-    pub(super) fn synthesize(&self, a: &App) {
-        while !a.stop_service.load(SeqCst) {
-            let mut q = self.state.lock().unwrap();
+    pub(super) fn synthesize(&self) {
+        while !self.stop_service.load(SeqCst) {
+            let mut q = self.tts.state.lock().unwrap();
             while q.waiting.is_empty() || q.ready.len() >= 3 {
-                if a.stop_service.load(SeqCst) {
+                if self.stop_service.load(SeqCst) {
                     return;
                 }
                 q = self
+                    .tts
                     .changed
                     .wait_timeout(q, Duration::from_secs(1))
                     .unwrap()
@@ -162,18 +167,27 @@ impl SpeechQueue {
             let speech = q.waiting.pop_front().unwrap();
             q.bytes -= speech.text.len();
             drop(q);
-            let current = || !a.stop_service.load(SeqCst) && speech.rev == a.rev.load(SeqCst);
+            let current = || !self.stop_service.load(SeqCst) && speech.rev == self.turn.get();
             let sound = if speech.text.is_empty() {
                 Ok((vec![], 16000))
             } else {
                 let text = speech.text.clone();
-                let cfg = a.db().setting();
+                let cfg = self.settings.synthesis();
                 cfg.and_then(|c| {
                     network::request(&network::TTS, current, move || providers::synth(&c, &text))
                 })
             };
-            let mut q = self.state.lock().unwrap();
+            let mut q = self.tts.state.lock().unwrap();
             if current() {
+                q.segment += 1;
+                let sound = sound.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    q.failed = Some(speech.rev);
+                    let waiting = q.waiting.len();
+                    q.waiting.retain(|s| s.text.is_empty());
+                    self.unsaid.fetch_sub(waiting - q.waiting.len(), SeqCst);
+                    q.bytes = 0;
+                    format!("第 {} 段合成中断，后续朗读已停止 · {e}", q.segment).into()
+                });
                 q.ready.push_back(Clip { speech, sound });
             }
         }
@@ -181,7 +195,8 @@ impl SpeechQueue {
 
     #[cfg(test)]
     pub(crate) fn queued_text(&self) -> String {
-        self.state
+        self.tts
+            .state
             .lock()
             .unwrap()
             .waiting

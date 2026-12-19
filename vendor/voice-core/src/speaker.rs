@@ -33,7 +33,16 @@ pub fn enroll<P: Profile>(stopped: impl Fn() -> bool) -> Result<Vec<f32>> {
     if stopped() {
         return Err("录入已取消".into());
     }
-    let samples = capture(audio::Audio::<P>::open_filtered(None)?, &stopped)?;
+    let mut mic = audio::Audio::<P>::open_filtered(None)?;
+    enroll_with(|| mic.read(), stopped)
+}
+
+/// Accept the same processed frames from a supervised device process.
+pub fn enroll_with(
+    read: impl FnMut() -> Result<Option<Frame>>,
+    stopped: impl Fn() -> bool,
+) -> Result<Vec<f32>> {
+    let samples = capture_frames(read, &stopped)?;
     let reference = Speaker::empty(load_model()?).embed(&samples)?;
     if stopped() {
         return Err("录入已取消".into());
@@ -41,7 +50,14 @@ pub fn enroll<P: Profile>(stopped: impl Fn() -> bool) -> Result<Vec<f32>> {
     Ok(reference)
 }
 
+#[cfg(test)]
 fn capture<P: Profile>(mut mic: audio::Audio<P>, stopped: impl Fn() -> bool) -> Result<Vec<i16>> {
+    capture_frames(|| mic.read(), stopped)
+}
+fn capture_frames(
+    mut read: impl FnMut() -> Result<Option<Frame>>,
+    stopped: impl Fn() -> bool,
+) -> Result<Vec<i16>> {
     let mut vad = crate::vad::Vad::new()?;
     let start = Instant::now();
     let mut samples = Vec::with_capacity(64_000);
@@ -53,7 +69,7 @@ fn capture<P: Profile>(mut mic: audio::Audio<P>, stopped: impl Fn() -> bool) -> 
         if start.elapsed() > Duration::from_secs(7) {
             return Err("录入超时，请检查麦克风".into());
         }
-        if let Some(frame) = mic.read()? {
+        if let Some(frame) = read()? {
             if vad.feed(&frame)? > 0.45 {
                 voiced += 1;
             }
@@ -62,7 +78,6 @@ fn capture<P: Profile>(mut mic: audio::Audio<P>, stopped: impl Fn() -> bool) -> 
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    drop(mic);
     if voiced < 75 || audio::power(&samples) < 0.003 {
         return Err("有效语音不足，请靠近麦克风连续说话 4 秒".into());
     }

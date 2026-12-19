@@ -71,12 +71,19 @@ async function listFiles(){
   }
  }catch(e){if(key===fileRequest){$('fileHint').textContent='';$('fileError').textContent=e.message}}
 }
+// Keep the original extension for documents. Never give a model-generated
+// page a renderable text/html blob in the authenticated management origin.
+function downloadName(name,binary){
+ const safe=name.replace(/[\u202a-\u202e\u2066-\u2069]/g,'');
+ if(/\.(html?|png|jpg|jpeg|webp|pdf|zip|xlsx|pptx|docx|mp3|wav|mp4|tsv|md|txt|json|log|csv|rst|yaml|toml|py|rs|c|cpp|h|bin)$/i.test(safe))return safe;
+ return safe+(binary?'.bin':'.txt');
+}
 function downloadFile(file){
- // Serve script drafts as plain text, never execute or render them.
- const bytes=file.base64?Uint8Array.from(atob(file.base64),c=>c.charCodeAt(0)):file.content;
- const blob=new Blob([bytes],{type:file.mime||'text/plain;charset=utf-8'});
+ const binary=typeof file.base64==='string';
+ const bytes=binary?Uint8Array.from(atob(file.base64),c=>c.charCodeAt(0)):file.content;
+ const blob=new Blob([bytes],{type:'application/octet-stream'});
  const a=document.createElement('a');
- a.download=/\.(png|jpg|jpeg|webp|pdf|zip|xlsx|pptx|docx|mp3|wav|mp4|tsv|md|txt|json|log|csv|rst|yaml|toml|py|rs|c|cpp|h)$/i.test(file.name)?file.name:file.name+(file.base64?'.bin':'.txt');
+ a.download=downloadName(file.name,binary);
  a.href=URL.createObjectURL(blob);
  document.body.append(a);
  a.click();a.remove();

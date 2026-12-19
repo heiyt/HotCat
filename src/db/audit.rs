@@ -50,6 +50,12 @@ impl Store {
         {
             return Err("无效的工具名称".into());
         }
+        if job > 0 {
+            self.0.execute(
+                "UPDATE jobs SET reserved=0 WHERE id=? AND reserved=1 AND status='执行中'",
+                [job],
+            )?;
+        }
         let n = self.0.execute(
             "INSERT INTO tool_audit(chat,job,actor,tool,started,status,user_msg)
              SELECT ?1,nullif(?2,0),?3,?4,unixepoch(),'执行中',?5
@@ -67,14 +73,64 @@ impl Store {
         Ok(self.0.last_insert_rowid())
     }
 
+    pub fn finish_device(&self, work: &Work, receipt: i64, result: &str) -> R<()> {
+        // The success receipt, job state, notification and reply must agree
+        // after a restart. Never leave a successful receipt on a running job.
+        let tx = self.0.unchecked_transaction()?;
+        let matched: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs j JOIN tool_audit a ON j.id=a.job
+            WHERE j.id=?1 AND j.rev=?2+1 AND j.status='应用中' AND a.id=?3 AND a.status='执行中')",
+            [work.id, work.revision, receipt],
+            |r| r.get(0),
+        )?;
+        if !matched {
+            return Err("设备动作记录已变化，请核对结果".into());
+        }
+        Self::close_receipt(&tx, receipt, "完成", None)?;
+        if !self.finish_job(work.id, JobOutcome::Complete, result, now())? {
+            return Err("设备动作已经执行，请核对结果".into());
+        }
+        if work.chat > 0
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chats WHERE id=?)",
+                [work.chat],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            let title = self.job_title(work.id)?;
+            self.write_reply(
+                work.chat,
+                &format!("《{title}》 · {result}"),
+                None,
+                None,
+                &[],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn finish_tool(&self, id: i64, success: bool) -> R<()> {
-        self.finish_turn_tool(id, success, None)
+        self.finish_turn_tool(
+            id,
+            if success {
+                ToolState::Complete
+            } else {
+                ToolState::Failed
+            },
+            None,
+        )
     }
 
     // Only fixed, application-defined failure categories may enter the audit log.
-    pub fn finish_turn_tool(&self, id: i64, success: bool, reason: Option<&'static str>) -> R<()> {
+    pub fn finish_turn_tool(
+        &self,
+        id: i64,
+        status: ToolState,
+        reason: Option<&'static str>,
+    ) -> R<()> {
         let tx = self.0.unchecked_transaction()?;
-        let state = if success { "完成" } else { "失败" };
+        let state = status.label();
         Self::close_receipt(&tx, id, state, reason)?;
         tx.commit()?;
         Ok(())
@@ -92,7 +148,7 @@ impl Store {
     ) -> R<()> {
         let tx = self.0.unchecked_transaction()?;
         let id = self.begin_turn_tool(chat, job, who, tool, user_msg)?;
-        Self::close_receipt(&tx, id, "已跳过", Some(reason))?;
+        Self::close_receipt(&tx, id, ToolState::Skipped.label(), Some(reason))?;
         tx.commit()?;
         Ok(())
     }
@@ -134,7 +190,7 @@ impl Store {
         let rows = q.query_map([limit.min(100) as i64], |r| {
             let mut event = json!({
                 "at": r.get::<_, i64>(0)?, "end": r.get::<_, Option<i64>>(1)?,
-                "who": r.get::<_, String>(2)?, "tool": r.get::<_, String>(3)?,
+                "who": Who::display_label(&r.get::<_, String>(2)?), "tool": r.get::<_, String>(3)?,
                 "status": r.get::<_, String>(4)?, "background": r.get::<_, bool>(5)?,
             });
             if let Some(msg) = r.get::<_, Option<i64>>(6)? {
@@ -182,8 +238,8 @@ mod tests {
         assert!(begin(d.last_message()?).is_err());
         let (_, second) = d.start_turn("另一轮", None)?;
         let pending = begin(second)?;
-        d.finish_turn_tool(done, true, Some("忽略"))?;
-        d.finish_turn_tool(failed, false, Some("请求超时"))?;
+        d.finish_turn_tool(done, ToolState::Complete, Some("忽略"))?;
+        d.finish_turn_tool(failed, ToolState::Failed, Some("请求超时"))?;
         let rows = d.recent_tools(10)?;
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["userMsg"], second);
@@ -239,8 +295,8 @@ mod tests {
         d.cancel_job(job, Some(1))?;
         assert_eq!(d.jobs()?[0]["status"], "取消中");
         assert!(d.delete_job(job, 2).is_err());
-        assert!(!d.finish_job(job, true, "迟到", now())?);
-        assert!(!d.progress(job, "执行中", "不可撤销取消")?);
+        assert!(!d.finish_job(job, JobOutcome::Complete, "迟到", now())?);
+        assert!(!d.progress(job, 1, "不可撤销取消")?);
         d.finish_tool(tool, true)?;
         assert_eq!(d.jobs()?[0]["status"], "已取消");
         assert_eq!(d.job_events(job)?[1]["status"], "工具完成");

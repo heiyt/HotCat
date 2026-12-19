@@ -1,12 +1,19 @@
+mod agent;
 mod api;
+mod behavior;
 mod board;
 mod conditions;
+mod coordination;
+use coordination::{Event, Lane};
 mod db;
 mod dialog;
+mod events;
 mod identity;
+mod mcp;
 mod mobile;
 mod providers;
 mod scheduler;
+mod session;
 mod sources;
 mod system;
 mod terminal;
@@ -32,13 +39,11 @@ type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Default, serde::Serialize)]
 struct Live {
-    turn: u64,
+    flow: coordination::Flow,
     #[serde(skip)]
-    text_reply: Option<i64>,
-    busy: bool,
-    draft: String,
+    tone: coordination::Tone,
+    turn: u64,
     error: String,
-    who: String,
     ready: bool,
     active: bool,
     phase: Option<voice::Phase>,
@@ -55,83 +60,95 @@ struct Live {
     enrolling: bool,
 }
 struct App {
-    store: Mutex<db::Store>,
-    live: Mutex<Live>,
+    store: Arc<Mutex<db::Store>>,
+    live: Arc<Mutex<Live>>,
+    events: Arc<events::Bus>,
     dispatch: Mutex<()>,
     files: PathBuf,
     file_lock: Mutex<()>,
-    review: Mutex<Option<terminal::Review>>,
-    host: Mutex<Option<terminal::host::Pending>>,
-    runner: Mutex<()>,
-    guest: Mutex<dialog::GuestSession>,
-    chat_epoch: AtomicU64,
-    rev: AtomicU64,
-    settings: AtomicU64,
+    access: terminal::Access,
+    sessions: session::Manager,
+    voice: Arc<voice::Runtime>,
+    behavior: behavior::Manager,
+    board: Arc<board::Manager>,
+    capabilities: Arc<system::capabilities::Registry>,
+    controls: tools::devices::Controls,
+    model: providers::ModelClient,
     inflight: AtomicUsize,
-    stop_service: AtomicBool,
-    audio: SyncSender<voice::Control>,
-    tts: voice::SpeechQueue,
-    unsaid: AtomicUsize,
+    stop_service: Arc<AtomicBool>,
 }
 impl App {
     fn new(store: db::Store, files: PathBuf, audio: SyncSender<voice::Control>) -> Self {
+        let live = Arc::default();
+        let events = Arc::default();
+        let sessions = session::Manager::default();
+        let store = Arc::new(Mutex::new(store));
+        let stop_service = Arc::new(AtomicBool::new(false));
+        let voice = Arc::new(voice::Runtime::new(
+            audio,
+            sessions.observe(),
+            db::SpeechSettings::new(store.clone()),
+            stop_service.clone(),
+        ));
         App {
-            store: Mutex::new(store),
+            behavior: behavior::Manager::new(Arc::clone(&live), Arc::clone(&events)),
+            voice,
+            sessions,
+            live,
+            events,
+            store,
             files,
             file_lock: Default::default(),
-            review: Default::default(),
-            runner: Default::default(),
-            host: Default::default(),
-            guest: Default::default(),
-            chat_epoch: Default::default(),
-            live: Default::default(),
+            access: Default::default(),
             dispatch: Default::default(),
-            rev: AtomicU64::new(1),
-            settings: AtomicU64::new(1),
+            board: Default::default(),
+            capabilities: Default::default(),
+            controls: Default::default(),
+            model: Default::default(),
             inflight: Default::default(),
-            stop_service: Default::default(),
-            audio,
-            tts: Default::default(),
-            unsaid: Default::default(),
+            stop_service,
         }
     }
-    fn db(&self) -> std::sync::MutexGuard<'_, db::Store> {
-        self.store.lock().unwrap()
+    fn db(&self) -> events::StoreGuard<'_> {
+        events::StoreGuard::new(self.store.lock().unwrap(), &self.events)
     }
+    // Cross-domain side effects run under dispatch. No session state lock
+    // is held while revoking approval or dropping queued audio.
     fn stop(&self) -> u64 {
-        self.host.lock().unwrap().take();
-        let rev = self.tts.cancel(self);
-        let mut l = self.live.lock().unwrap();
-        l.turn = rev;
-        l.text_reply = None;
-        l.busy = false;
-        l.draft.clear();
+        self.advance(None, None)
+    }
+    fn advance(&self, ticket: Option<u64>, start: Option<(Who, bool)>) -> u64 {
+        if start.is_some_and(|(who, _)| !who.personal()) {
+            self.emit(Event::ForgetTone);
+        }
+        self.access.cancel_command();
+        let rev = self.sessions.advance(ticket, start);
+        self.voice.cancel(&self.behavior);
+        self.emit(Event::Advance(rev, start.map(|(_, voice)| voice)));
         rev
     }
-    // Called under dispatch when the active chat or identity policy changes.
-    fn reset_chat(&self) {
-        self.review.lock().unwrap().take();
-        self.chat_epoch.fetch_add(1, SeqCst);
-        self.stop();
-        self.guest.lock().unwrap().clear();
-    }
-    fn notice(&self, s: &str) {
-        let mut l = self.live.lock().unwrap();
-        l.notice = if s.chars().count() > 80 {
-            format!("{}…", s.chars().take(79).collect::<String>())
+    fn stop_voice(&self) -> u64 {
+        if self.sessions.text_active() {
+            self.sessions.current()
         } else {
-            s.into()
-        };
-        drop(l);
-        let cfg = self.db().setting();
-        if cfg.as_ref().is_ok_and(voice::notifications_enabled) {
-            if let Err(e) = self.tts.defer(s) {
-                self.error(e);
-            }
+            self.stop()
         }
     }
+    fn invalidate_capture(&self) {
+        self.voice.reload(&self.live);
+        self.sessions.invalidate_voice();
+        self.stop_voice();
+        self.emit(Event::AudioReset(String::new()));
+    }
+    fn reset_chat(&self) {
+        self.emit(Event::ForgetTone);
+        self.access.cancel_review();
+        self.sessions.invalidate_voice();
+        self.stop();
+        self.sessions.forget_results();
+    }
     fn error(&self, e: impl ToString) {
-        self.live.lock().unwrap().error = e.to_string()
+        self.emit(Event::Error(e.to_string()));
     }
 }
 fn private_dir(p: &std::path::Path) -> R<()> {
@@ -147,7 +164,52 @@ fn private_dir(p: &std::path::Path) -> R<()> {
     }
     Ok(())
 }
+// A dying instance may have released its TCP listener just before flock.
+// Never touch SQLite until the kernel has granted this process exclusive access.
+fn lock_data_dir(root: &std::path::Path) -> R<fs::File> {
+    let directory = fs::File::open(root)?;
+    let mut backoff = [50, 100, 200, 400].into_iter();
+    loop {
+        match directory.try_lock() {
+            Ok(()) => return Ok(directory),
+            Err(fs::TryLockError::WouldBlock) => {
+                let Some(ms) = backoff.next() else {
+                    return Err("无法独占数据目录，请确认没有另一个热猫服务".into());
+                };
+                eprintln!("数据目录占用，{ms} 毫秒后重试");
+                thread::sleep(Duration::from_millis(ms));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+#[test]
+fn startup_waits_for_the_previous_directory_owner() -> R<()> {
+    let path = workspace::test_root("pending-lock");
+    let first = lock_data_dir(&path)?;
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(first);
+    });
+    let second = lock_data_dir(&path)?;
+    release.join().unwrap();
+    assert!(matches!(
+        fs::File::open(&path)?.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(second);
+    fs::remove_dir(path)?;
+    Ok(())
+}
+
 fn main() -> R<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|v| v == "--audio-worker")
+    {
+        return voice::worker::serve();
+    }
     let root = if let Some(p) = std::env::var_os("HOTCAT_HOME") {
         PathBuf::from(p)
     } else {
@@ -163,12 +225,15 @@ fn main() -> R<()> {
     if args.first().is_some_and(|x| x != "serve") {
         return api::cli(&root, &addr, &args);
     }
-    let server = tiny_http::Server::http(&addr)?;
+    let server = api::listen(&addr)?;
     // SQLite, model features and the access token must stay local to this user.
     unsafe {
         libc::umask(0o077);
     }
     private_dir(&root)?;
+    // Keep a second port or a stale service from running restart recovery
+    // against the live scheduler. Linux releases flock on process exit.
+    let _directory_lock = lock_data_dir(&root)?;
     let files = root.join("files");
     private_dir(&files)?;
     let store = db::Store::open(&root.join("hotcat.db"))?;
@@ -187,10 +252,17 @@ fn main() -> R<()> {
     }
     let (audio, control) = mpsc::sync_channel(16);
     let a = Arc::new(App::new(store, files, audio));
-    let quit = a.clone();
-    ctrlc::set_handler(move || quit.stop_service.store(true, SeqCst))?;
-    voice::spawn(a.clone(), control);
-    let board = board::spawn(a.clone());
+    let quit = a.stop_service.clone();
+    ctrlc::set_handler(move || quit.store(true, SeqCst))?;
+    let capture = voice::spawn(a.clone(), control);
+    a.board.configure(field(&a.db().setting()?, "serial"));
+    let board = a
+        .board
+        .clone()
+        .spawn(a.live.clone(), a.stop_service.clone(), a.events.clone());
+    a.capabilities
+        .clone()
+        .spawn(a.stop_service.clone(), a.events.clone());
     scheduler::spawn(a.clone());
     println!(
         "HotCat {} · http://{addr} · hotcat url 获取登录链接",
@@ -198,7 +270,18 @@ fn main() -> R<()> {
     );
     let result = api::serve(a.clone(), server, &token, &addr);
     a.stop_service.store(true, SeqCst);
+    a.voice.wake(&a.live);
     board.thread().unpark();
+    // Bound service shutdown even if opening or closing PCM is stuck.
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    while !capture.is_finished() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if capture.is_finished() {
+        capture.join().map_err(|_| "音频管理线程异常退出")?;
+    } else {
+        eprintln!("音频管理线程退出超时，请检查音频进程和驱动状态");
+    }
     board.join().map_err(|_| "控制板线程异常退出")?;
     result
 }

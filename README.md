@@ -3,10 +3,14 @@
   <h1>HotCat · 热猫</h1>
   <p><strong>一只住在 Linux 设备里的语音助手</strong></p>
   <p>说话能打断，聊天有记忆，还能帮你查资料、管设备、跑任务。</p>
-  <p><a href="#快速开始">快速开始</a> · <a href="GUIDE.md">使用指南</a> · <a href="ARCHITECTURE.md">架构设计</a> · <a href="STATUS.md">实现状态</a></p>
+  <p><a href="#快速开始">快速开始</a> · <a href="GUIDE.md">使用指南</a> · <a href="ARCHITECTURE.md">架构设计</a></p>
 </div>
 
 热猫用 Rust 编写，可以在没有桌面的 **Linux ARM64** 开发板上独立运行。接上麦克风和扬声器就能语音交互，也可以通过浏览器或 SSH 打字聊天。无需外部智能体或机器人控制板。
+
+文字请求按顺序处理，可修改或撤销排队消息。麦克风和扬声器由同一程序启动的独立进程管理。工具开关、串口和语音模式分别生效。聊天中显示记忆工具的写入状态，记忆页可编辑主题、重要度和到期时间。任务中心保留未读通知，可以组合两个阈值并要求持续满足。升级前，请先停服务并备份完整数据目录，详见[升级与故障排查](GUIDE.md#升级与故障排查)。
+
+**1.2.0** 在“设备”页显示前台与后台各自的进度和执行回执。在“记忆”页可预览共同主题关联，在“任务中心”可登记长期目标。主人对话支持设置长期表达风格和短期语气。主动跟进和本机 MCP 只读查询默认关闭，使用前请看[设置与限制](GUIDE.md#长期目标和主动跟进)。
 
 ## 试着对热猫说
 
@@ -20,12 +24,10 @@
 
 ## 快速开始
 
-在 Linux ARM64 上准备稳定版 Rust。以下以 Debian 或 Ubuntu 为例，用普通用户启动服务。
+在 Linux ARM64 上准备稳定版 Rust。以下以 Debian 或 Ubuntu 为例，在当前工程根目录构建，用普通用户启动服务。
 
 ```sh
-sudo apt install git build-essential pkg-config libasound2-dev
-git clone https://github.com/heiyt/HotCat.git
-cd HotCat
+sudo apt install build-essential pkg-config libasound2-dev
 cargo build --release --locked
 mkdir -p ~/.local/opt/hotcat
 cp target/release/hotcat vendor/voice-core/audio/campplus.onnx deploy/hotcat.service ~/.local/opt/hotcat/

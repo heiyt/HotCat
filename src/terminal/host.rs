@@ -9,7 +9,7 @@ use std::{
     os::unix::process::CommandExt,
     process::{Command, Stdio},
 };
-pub struct Pending {
+pub(super) struct Pending {
     view: V,
     rev: u64,
     until: Instant,
@@ -70,18 +70,19 @@ impl Drop for Outbox {
     }
 }
 pub fn summary(a: &App) -> V {
-    a.host
+    a.access
+        .host
         .lock()
         .unwrap()
         .as_ref()
-        .filter(|p| p.until > Instant::now() && p.rev == a.rev.load(SeqCst))
+        .filter(|p| p.until > Instant::now() && p.rev == a.sessions.current())
         .map(|p| p.view.clone())
         .unwrap_or_default()
 }
 pub fn decide(a: &App, x: &V) -> R<V> {
-    let mut slot = a.host.lock().unwrap();
+    let mut slot = a.access.host.lock().unwrap();
     let req = slot.as_ref().ok_or("当前没有待确认的命令")?;
-    if req.rev != a.rev.load(SeqCst)
+    if req.rev != a.sessions.current()
         || req.until <= Instant::now()
         || x["ticket"] != req.view["ticket"]
         || x["command"] != req.view["command"]
@@ -138,13 +139,18 @@ fn execute(
     if command.trim().is_empty() || command.len() > 2048 || command.chars().any(unreadable) {
         return Err(Kind::InvalidCommand);
     }
+    let version = a.access.host_version();
+    let cancelled = || {
+        a.access.host_version() != version
+            || a.sessions.current() != rev
+            || a.stop_service.load(SeqCst)
+    };
     let check = || -> Result<V, Kind> {
         let d = a.db();
         let cfg = d.setting().map_err(|_| Kind::Unavailable)?;
         if chat <= 0
             || chat != d.active().map_err(|_| Kind::Unavailable)?
-            || a.rev.load(SeqCst) != rev
-            || a.stop_service.load(SeqCst)
+            || cancelled()
             || !enabled(&cfg, who)
         {
             return Err(Kind::Cancelled);
@@ -155,7 +161,7 @@ fn execute(
     let mut bytes = [0u8; 16];
     getrandom::getrandom(&mut bytes).map_err(|_| Kind::StartFailed)?;
     let ticket: String = bytes.iter().map(|v| format!("{v:02x}")).collect();
-    let until = {
+    let (until, grant) = {
         let _guard = a.dispatch.lock().unwrap();
         let cfg = check()?;
         let code =
@@ -172,35 +178,39 @@ fn execute(
             view["correction"] = json!(kind.summary());
         }
         let until = Instant::now() + PENDING;
-        *a.host.lock().unwrap() = Some(Pending {
+        *a.access.host.lock().unwrap() = Some(Pending {
             view,
             rev,
             until,
             reply,
         });
-        until
+        (until, a.access.approval_version())
     };
     if who == Who::Owner {
         announce(a, rev);
     }
+    a.events.signal();
     let allowed = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
     {
-        let mut slot = a.host.lock().unwrap();
+        let mut slot = a.access.host.lock().unwrap();
         if slot.as_ref().is_some_and(|p| p.view["ticket"] == ticket) {
             slot.take();
         }
     }
-    {
-        let mut live = a.live.lock().unwrap();
-        if live.turn == rev && live.error == WAIT_HINT {
-            live.error.clear();
-        }
-    }
+    a.emit(Event::DismissHint(rev, WAIT_HINT));
+    a.events.signal();
     approval(allowed)?;
     let outbox = Outbox::new(a, &ticket).map_err(|_| Kind::StartFailed)?;
     let mut child = {
         let _guard = a.dispatch.lock().unwrap();
         check()?;
+        // Revocation can race an affirmative reply already in the channel.
+        if a.access.approval_version() != grant {
+            return Err(Kind::Cancelled);
+        }
+        if Instant::now() >= until {
+            return Err(Kind::ApprovalTimeout);
+        }
         if unsafe { libc::geteuid() } == 0 {
             return Err(Kind::Unavailable);
         }
@@ -226,7 +236,7 @@ fn execute(
         if let Some(status) = child.try_wait().map_err(|_| Kind::Unknown)? {
             break status;
         }
-        let interrupted = a.rev.load(SeqCst) != rev || a.stop_service.load(SeqCst);
+        let interrupted = cancelled();
         if interrupted || Instant::now() > deadline {
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -297,7 +307,7 @@ pub fn announce(a: &App, rev: u64) {
     } else {
         ""
     };
-    let _ = a.say(
+    let _ = a.voice.say(
         rev,
         &format!("{correction}{info}同意请说确认执行，加上以下六位数字。验证码为，{digits}也可以说取消执行。"),
         "neutral",
@@ -345,7 +355,7 @@ pub fn voice(a: &App, who: Who, text: &str) -> bool {
             return true;
         }
     }
-    let slot = a.host.lock().unwrap();
+    let slot = a.access.host.lock().unwrap();
     if slot
         .as_ref()
         .is_some_and(|p| p.view["ticket"] == view["ticket"])
@@ -382,7 +392,7 @@ fn invalid_commands_never_reach_approval() -> R<()> {
     let store = db::Store::open(":memory:".as_ref())?;
     let app = App::new(store, PathBuf::new(), mpsc::sync_channel(1).0);
     for cmd in [" ", "one\ntwo", "print\u{202e}hidden", &"x".repeat(2049)] {
-        let result = run(&app, 0, Who::Admin, cmd, app.rev.load(SeqCst), None);
+        let result = run(&app, 0, Who::Admin, cmd, app.sessions.current(), None);
         assert_eq!(result.kind, Kind::InvalidCommand);
         assert_eq!(result.model.unwrap_err().to_string(), result.kind.reason());
         assert!(summary(&app).is_null());

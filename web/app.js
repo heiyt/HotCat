@@ -59,7 +59,11 @@ function bubble(line){
   const label=line.role==='user'?line.voice+'语音':line.voice==='访客'?'访客回复':'语音回复';
   box.append(elem('small',label+(line.temporary?' · 临时，挂断后清空':''),'voiceLabel'));
  }
- if(line.role!=='assistant'){box.append(line.content);return box}
+ if(line.role!=='assistant'){
+  box.append(line.content);
+  if(line.memoryWrite)box.append(elem('small','记忆写入 · '+line.memoryWrite,'voiceLabel'));
+  return box;
+ }
  const content=line.content.replace(/^- (?=\S)/gm,'• ');
  // Keep all model output as text, including HTML. Only render paired bold markers.
  let end=0;
@@ -132,7 +136,7 @@ function renderActivity(events){
   for(const e of group){
    const line=elem('p',new Date(e.at*1000).toLocaleTimeString()+' · '+(toolLabels[e.tool]||e.tool)+' · ');
    const reason=e.reason?'（'+e.reason+'）':'';
-   line.append(elem(e.status==='失败'?'strong':'span',e.status+reason));
+   line.append(elem(['失败','待核实'].includes(e.status)?'strong':'span',e.status+reason));
    box.append(line);
   }
   return box;
@@ -141,10 +145,10 @@ function renderActivity(events){
 function display(){
  const {live:l,settings:c}=data;
  $('name').textContent=c.name;$('status').textContent=!c.voice?'文字模式':l.ready?l.active?'对话中':'等待唤醒':'音频未就绪';
- const error=Date.now()<until?message:l.error||l.audio_error||l.notice;
+ const error=Date.now()<until?message:l.error||l.queue_warning||(c.voice&&l.audio_error)||l.notice;
  $('banner').textContent=error;$('banner').hidden=!error;
  const pending=$('pendingApproval');
- const waiting=data.hostRequest?'主机命令':data.review&&!data.review.running?'工作区脚本':'';
+ const waiting=data.pendingApproval==='host'?'主机命令':data.pendingApproval==='script'?'工作区脚本':'';
  pending.hidden=page==='chat'||!waiting;
  if(!pending.hidden)pending.textContent=waiting+'待确认 · 去聊天页查看 →';
  $('talk').textContent=!c.voice&&!openingVoice?'重新开启':l.active?'挂断':'直接对话';
@@ -153,14 +157,29 @@ function display(){
  const phase=inCall?(voiceLabels[l.phase]||'聆听中'):c.voice?$('status').textContent:openingVoice?'正在开启语音…':'语音已关闭';
  if($('phase').textContent!==phase)$('phase').textContent=phase;
  const hint=l.phase==='speaking'?'可以随时打断我':l.phase==='connecting'?'正在连接豆包':l.phase==='listening'?'请直接说话':'可以继续说';
- $('who').textContent=!c.voice||!l.ready?'':inCall?(c.engine==='seeduplex'?'豆包访客 · ':'')+hint:'说「'+c.wake+'」唤醒我';
+ const speaker=c.engine==='seeduplex'?'豆包访客':l.who==='主人'||l.who==='访客'?l.who:'';
+ $('who').textContent=!c.voice||!l.ready?'':inCall?[speaker,hint].filter(Boolean).join(' · '):'说「'+c.wake+'」唤醒我';
  if($('cat').getAttribute('class')!==(l.emotion||'neutral'))$('cat').setAttribute('class',l.emotion||'neutral');
  $('mouth').setAttribute('ry',l.speaking?Math.min(10,l.mouth/7):0);
- $('send').textContent=l.busy?'停止':'发送 ↑';
+ $('stopChat').hidden=!l.busy;
+ $('stopChat').textContent=data.queued?.length?'全部停止':'停止';
+ $('send').textContent=l.busy&&l.who==='本机'?'排队发送':'发送 ↑';
  $('finger').textContent=l.enrolling?'正在录音，请连续说话 4 秒':c.print?'已在本机保存声纹特征。短句可能无法判断身份。':'暂未录入。开放模式下语音按访客权限处理。';
  if(data.seedVoices)seedVoices=data.seedVoices;
  if(!prefs||(!prefs.dirty&&JSON.stringify(prefs.raw)!==JSON.stringify(c)))makePrefs(c);
  if(page==='devices'){
+ const f=l.flow;
+ if(f){
+  const progress=p=>p.source+' · '+p.stage+(p.tool?' · '+(toolLabels[p.tool]||p.tool):'')+(p.round?' · 第 '+p.round+' 轮':'')+(p.last_result?' · 上次回执 '+p.last_result:'');
+  const lines=[f.foreground?progress(f.foreground):'前台空闲'+(f.last_turn?' · 上轮'+f.last_turn:''),'后台运行 '+f.jobs.length+' / 2'+(f.last_job?' · 最近'+f.last_job:''),...f.jobs.map(progress)];
+  if(f.mcp)lines.push('本轮 MCP · '+f.mcp);
+  if(l.tone){
+   const mood={happy:'开心',sad:'低落',playful:'俏皮',curious:'好奇',angry:'生气',surprised:'惊讶',sleepy:'困倦'};
+   lines.push('对话语气 · '+(mood[l.tone[0]]||l.tone[0])+' · '+l.tone[1]+'/100');
+  }
+  const panel=$('runtimeFlow');
+  if(panel.dataset.state!==JSON.stringify(lines)){panel.dataset.state=JSON.stringify(lines);panel.replaceChildren(...lines.map(s=>elem('p',s)))}
+ }
  const t=l.telemetry;const fresh=t&&Date.now()/1000-t.at<6;
  $('hardware').textContent='控制板 · '+l.board+'　麦克风 · '+(l.ready?'就绪':'未连接')+'　整机 · '+(fresh?(t.amps??'—')+' A / '+(t.watts??'—')+' W':'暂无读数');
  }
@@ -169,7 +188,9 @@ function display(){
   renderActivity(data.recentTools||[]);
   $('activity').dataset.rev=data.revision;
  }
- const sig=JSON.stringify([page,data.active,data.chats,data.messages,data.memories,data.jobs,data.hostRequest,data.review,c.files,l.draft,l.busy]);
+ if(page==='memory'){renderMemories(data.memories);return}
+ if(page!=='chat'&&page!=='tasks')return;
+ const sig=page==='tasks'?JSON.stringify([data.goals,c.proactive,data.jobs,data.inbox,c.files,c.tools]):JSON.stringify([page,data.active,data.chats,data.messages,data.queued,data.queueTurns,data.hostRequest,data.review,c.files,l.draft,l.busy]);
  if(last===sig)return;last=sig;
  if(page==='chat'){
  renderHistory(data.chats,data.active);
@@ -178,14 +199,21 @@ function display(){
  if(!data.messages.length&&!l.busy){let empty=elem('div','','empty');empty.append(document.querySelector('.brand svg').cloneNode(true),elem('h1','想聊点什么？'),elem('p','输入文字，或切换到语音唤醒我。'));m.append(empty)}
  for(const line of data.messages)m.append(bubble(line));
  if(l.busy)m.append(bubble({role:'assistant',content:l.draft||'正在思考…'}));
+ for(const [index,text] of (data.queued||[]).entries()){
+  const pending=bubble({role:'user',content:text});
+  pending.prepend(elem('small','排队中','voiceLabel'));
+  const turn=data.queueTurns?.[index];
+  if(turn){
+   const ref={turn,previous:text};
+   pending.append(btn('编辑',()=>{
+    const value=prompt('修改排队消息',text);
+    if(value!==null&&value!==text)act('edit_queued',{...ref,text:value});
+   }),btn('取消排队',()=>act('cancel_queued',ref)));
+  }
+  m.append(pending);
+ }
  showApprovals(m);
  if(near||change||waiting)m.scrollTop=m.scrollHeight;
- }
- if(page==='memory'){
- $('memories').replaceChildren();
- for(const {id,text} of data.memories){
- const box=elem('div',text,'box'),r=elem('div','','row');r.append(btn('修改',()=>edit(id,text)),btn('忘记',()=>confirm('删除这条记忆？')&&act('forget',{id})));box.append(r);$('memories').append(box)}
- if(!data.memories.length)$('memories').textContent='还没有长期记忆。';
  }
  if(page==='tasks')renderJobs(data.jobs);
 }
@@ -205,7 +233,8 @@ async function sync(){
  display();
  }catch(e){if(locked){$('status').textContent='等待配对';return}note(e.message);$('status').textContent='连接中断'}finally{polling=false;if(refresh){refresh=false;void sync()}}
 }
-$('compose').onsubmit=async e=>{e.preventDefault();if(!data)return;if(data.live.busy){act('stop');return}
+$('stopChat').onclick=()=>act('stop');
+$('compose').onsubmit=async e=>{e.preventDefault();if(!data||$('send').disabled)return;
  const area=e.target.querySelector('textarea'),text=area.value.trim();if(!text)return;
  $('send').disabled=true;
  const ok=await act('chat',{text,active:Number($('messages').dataset.chat)});
@@ -275,13 +304,58 @@ function editTitle(chat){
  editor.showModal();input.select();
 }
 $('talk').onclick=()=>data?.settings.voice?act(data.live.active?'hang':'call'):enterVoice();
-function edit(id,old){let text=prompt('保存什么？',old);if(text)act('remember',{id,text,previous:old})}
-$('add').onclick=()=>edit(0,'');
+initMemory();
 initTasks();
 initFiles();
 $('refresh').onclick=async()=>{let v=await act('system');if(v)$('stats').textContent=JSON.stringify(v,null,2)};
 $('clear').onclick=()=>{if(confirm('删除声纹并恢复开放模式？')){prefs=false;act('clear_print')}};
 $('enroll').onclick=()=>{if(confirm('开始采集 4 秒本机麦克风声音？仅保存声纹特征，当前语音将暂停。')){prefs=false;act('enroll',{consent:true})}};
 initSettings();
-async function poll(){await sync();setTimeout(poll,document.hidden?2400:page==='voice'?85:data?.live.busy?350:1200)}
+// A notification carries no state. Always reconcile from authenticated snapshots,
+// including on the first event after reconnect or a hidden tab becoming visible.
+let pushHealthy=false,subscription;
+async function changes(){
+ let backoff=1000;
+ while(true){
+  if(locked||!data||document.hidden){await new Promise(r=>setTimeout(r,1000));continue}
+  subscription=new AbortController();
+  let watchdog;
+  const reset=()=>{
+   clearTimeout(watchdog);
+   watchdog=setTimeout(()=>subscription.abort(),12000);
+  };
+  try{
+   reset();
+   const res=await fetch('/api',{method:'POST',headers:{...(!phone?{Authorization:'Bearer '+key}:{}),'Content-Type':'application/json'},body:'{"op":"events"}',signal:subscription.signal});
+   if(!res.ok||!res.headers.get('content-type')?.includes('text/event-stream'))throw Error('状态推送不可用');
+   const reader=res.body.pipeThrough(new TextDecoderStream()).getReader();
+   let pending='';
+   for(;;){
+    const {done,value}=await reader.read();
+    if(done)break;
+    reset();pushHealthy=true;backoff=1000;
+    pending+=value;
+    const split=pending.lastIndexOf('\n\n');
+    if(split>=0){
+     if(pending.slice(0,split).includes('data: sync'))void sync();
+     pending=pending.slice(split+2);
+    }
+    if(pending.length>2048)throw Error('状态事件过长');
+   }
+  }catch{
+   subscription.abort();
+   pushHealthy=false;
+   await new Promise(r=>setTimeout(r,backoff));
+   backoff=Math.min(15000,backoff*2);
+  }finally{clearTimeout(watchdog);pushHealthy=false}
+ }
+}
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden)subscription?.abort();else void sync();
+});
+async function poll(){
+ if(!document.hidden)await sync();
+ setTimeout(poll,pushHealthy?5000:document.hidden?3000:page==='voice'?150:data?.live.busy?350:1200);
+}
 poll();
+void changes();

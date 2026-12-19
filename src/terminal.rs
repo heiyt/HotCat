@@ -9,10 +9,88 @@ use std::time::Instant;
 pub mod sandbox;
 const PENDING: Duration = Duration::from_secs(180);
 
-pub fn query(topic: &str) -> R<String> {
-    use std::process::Command;
-    // Never pass model-provided strings as paths, arguments, or shell input.
-    let (program, args): (&str, &[&str]) = match topic {
+// Each class of grant has its own generation. Restoring a permission never
+// resurrects an earlier approval. Child modules alone can touch the slots.
+#[derive(Default)]
+pub struct Access {
+    review: Mutex<Option<Review>>,
+    host: Mutex<Option<host::Pending>>,
+    runner: Mutex<()>,
+    host_generation: AtomicU64,
+    scripts: AtomicU64,
+    owner: AtomicU64,
+}
+impl Access {
+    pub fn cancel_command(&self) {
+        self.host.lock().unwrap().take();
+    }
+    pub fn cancel_review(&self) {
+        self.review.lock().unwrap().take();
+    }
+    pub fn revoke(&self, host: bool, scripts: bool, owner: bool) {
+        if host {
+            self.host_generation.fetch_add(1, SeqCst);
+        }
+        if owner {
+            self.owner.fetch_add(1, SeqCst);
+        }
+        if host || owner {
+            // The displayed challenge can also be answered by voice.
+            self.cancel_command();
+        }
+        if scripts {
+            self.scripts.fetch_add(1, SeqCst);
+        }
+        if scripts || owner {
+            let mut slot = self.review.lock().unwrap();
+            if scripts || slot.as_ref().is_some_and(|r| r.who == Who::Owner) {
+                slot.take();
+            }
+        }
+    }
+    fn host_version(&self) -> u64 {
+        self.host_generation.load(SeqCst)
+    }
+    // Before spawn the approval is also bound to the identity that could
+    // answer the challenge. Already running commands use host_version.
+    fn approval_version(&self) -> (u64, u64) {
+        (self.host_version(), self.owner.load(SeqCst))
+    }
+    fn script_version(&self, who: Who) -> (u64, Option<u64>) {
+        (
+            self.scripts.load(SeqCst),
+            (who == Who::Owner).then(|| self.owner.load(SeqCst)),
+        )
+    }
+}
+
+#[test]
+fn revoked_challenge_cannot_launch_after_approval() {
+    let grants = Access::default();
+    let before = grants.approval_version();
+    let running = grants.host_version();
+    let admin = grants.script_version(Who::Admin);
+    let owner = grants.script_version(Who::Owner);
+    grants.revoke(false, false, true);
+    assert_ne!(grants.approval_version(), before);
+    assert_eq!(grants.host_version(), running);
+    assert_eq!(grants.script_version(Who::Admin), admin);
+    assert_ne!(grants.script_version(Who::Owner), owner);
+    let next = grants.approval_version();
+    grants.revoke(false, true, false);
+    assert_ne!(grants.script_version(Who::Admin), admin);
+    assert_eq!(grants.approval_version(), next);
+    grants.revoke(true, false, false);
+    assert_ne!(grants.approval_version(), next);
+    assert_ne!(grants.host_version(), running);
+}
+
+pub const TOPICS: [&str; 7] = [
+    "disk", "memory", "system", "uptime", "clock", "cpu", "python",
+];
+// Discovery and execution share exactly the same whitelist.
+pub fn query_command(topic: &str) -> R<(&'static str, &'static [&'static str])> {
+    Ok(match topic {
         "disk" => (
             "/usr/bin/df",
             &["-h", "--output=size,used,avail,pcent", "/"],
@@ -24,7 +102,11 @@ pub fn query(topic: &str) -> R<String> {
         "clock" => ("/usr/bin/date", &["-Is"]),
         "python" => ("/usr/bin/python3", &["-I", "-S", "--version"]),
         _ => return Err("没有开放这项终端查询".into()),
-    };
+    })
+}
+pub fn query(topic: &str) -> R<String> {
+    use std::process::Command;
+    let (program, args) = query_command(topic)?;
     let out = system::run_command(Command::new(program).env_clear().args(args))?;
     if !out.status.success() {
         return Err("终端查询失败，请检查本机是否支持对应程序和参数".into());
@@ -41,7 +123,7 @@ enum Stage {
     Success,
     Failed,
 }
-pub struct Review {
+struct Review {
     ticket: String,
     chat: i64,
     who: Who,
@@ -87,7 +169,7 @@ fn snapshot(a: &App, name: &str) -> R<(String, String)> {
 
 #[cfg(test)]
 pub fn request(a: &App, chat: i64, who: Who, name: &str) -> R<String> {
-    request_checked(a, chat, who, name, None)
+    request_checked(a, chat, who, name, None, a.sessions.current())
 }
 
 pub fn request_checked(
@@ -96,16 +178,17 @@ pub fn request_checked(
     who: Who,
     name: &str,
     expected_digest: Option<&str>,
+    rev: u64,
 ) -> R<String> {
     let _guard = a.dispatch.lock().unwrap();
     let (cfg, active) = {
         let d = a.db();
         (d.setting()?, d.active()?)
     };
-    if !enabled(&cfg, who) || chat <= 0 || chat != active {
+    if a.sessions.current() != rev || !enabled(&cfg, who) || chat <= 0 || chat != active {
         return Err("当前聊天或权限不允许申请脚本".into());
     }
-    let mut slot = a.review.lock().unwrap();
+    let mut slot = a.access.review.lock().unwrap();
     if slot.as_ref().is_some_and(Review::active) {
         return Err("已有待处理脚本，请先处理".into());
     }
@@ -132,7 +215,7 @@ pub fn request_checked(
     Ok(status.into())
 }
 pub fn status(a: &App, chat: i64, who: Who) -> String {
-    let slot = a.review.lock().unwrap();
+    let slot = a.access.review.lock().unwrap();
     slot.as_ref()
         .filter(|r| r.chat == chat && r.who == who)
         .map_or("本次聊天没有脚本申请", Review::description)
@@ -144,7 +227,7 @@ pub fn local(a: &App, x: &V) -> R<V> {
     let _guard = a.dispatch.lock().unwrap();
     let d = a.db();
     let (cfg, chat) = (d.setting()?, d.active()?);
-    let mut slot = a.review.lock().unwrap();
+    let mut slot = a.access.review.lock().unwrap();
     let req = slot.as_mut().ok_or("暂无待确认脚本")?;
     let op = field(x, "op");
     if op != "script_preview" && req.ticket != field(x, "ticket") {
@@ -162,7 +245,7 @@ pub fn local(a: &App, x: &V) -> R<V> {
         } else {
             Stage::Failed
         };
-        a.live.lock().unwrap().notice = req.description().into();
+        a.emit(Event::Notice(req.description().into()));
         return Ok(json!({"ok":true}));
     }
     if req.stage != Stage::Pending || !enabled(&cfg, req.who) || req.chat != chat {
@@ -172,7 +255,7 @@ pub fn local(a: &App, x: &V) -> R<V> {
         req.stage = Stage::Rejected;
         let audit = d.begin_tool(chat, 0, req.who, "script_reject")?;
         d.finish_tool(audit, true)?;
-        a.live.lock().unwrap().notice = req.description().into();
+        a.emit(Event::Notice(req.description().into()));
         return Ok(json!({"ok":true}));
     }
     let (body, digest) = snapshot(a, &req.name).inspect_err(|_| req.stage = Stage::Rejected)?;

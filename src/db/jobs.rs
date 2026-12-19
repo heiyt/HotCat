@@ -102,6 +102,33 @@ pub(super) fn initialize(c: &Connection) -> R<()> {
                 (SELECT id FROM job_events WHERE job=new.id ORDER BY id DESC LIMIT 1 OFFSET 48);
         END;")?;
     audit::initialize(&tx)?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='reserved')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute_batch("ALTER TABLE jobs ADD COLUMN reserved INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    inbox::initialize(&tx)?;
+    documents::initialize(&tx)?;
+    // Only a claim which never crossed the durable start fence is retryable.
+    // Old databases lack that proof, so interrupted legacy jobs stay uncertain.
+    tx.execute(
+        "UPDATE jobs SET status='等待中',reserved=0,rev=rev+1,
+        detail='重启前尚未开始，已安全重新排队'
+        WHERE status='执行中' AND reserved=1 AND kind IN ('后台任务','定时执行')
+        AND NOT EXISTS(SELECT 1 FROM tool_audit WHERE job=jobs.id AND status='待核实')",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE jobs SET status='已暂停',rev=rev+1,
+        detail='条件已过期，未执行。恢复后等待新触发'
+        WHERE status='执行中' AND reserved=1 AND kind='条件触发'
+         AND NOT EXISTS(SELECT 1 FROM tool_audit WHERE job=jobs.id AND status='待核实')",
+        [],
+    )?;
+    tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS condition_time(job INTEGER PRIMARY KEY,rev INTEGER,first INTEGER,last INTEGER);
+        DELETE FROM condition_time;")?;
     // Never replay queued events or an interrupted operation. Preserve a held
     // threshold until a fresh sample actually resets it.
     tx.execute(
@@ -109,8 +136,15 @@ pub(super) fn initialize(c: &Connection) -> R<()> {
          WHERE pending=1 AND status='等待中'",
         [],
     )?;
+    {
+        let mut q=tx.prepare("SELECT id,coalesce(nullif(title,''),txt) FROM jobs WHERE status IN ('执行中','取消中','应用中')")?;
+        for row in q.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+            let (id, body) = row?;
+            inbox::record(&tx, id, "待核实", &body)?;
+        }
+    }
     tx.execute(
-        "UPDATE jobs SET status='待核实',rev=rev+1,pending=0,
+        "UPDATE jobs SET status='待核实',reserved=0,rev=rev+1,pending=0,
          detail='服务中断，请核对已执行的操作。本次不会自动重试。'
          WHERE status IN ('执行中','取消中','应用中')",
         [],
@@ -205,13 +239,29 @@ impl Store {
         Ok(())
     }
 
-    pub fn progress(&self, id: i64, status: &str, detail: &str) -> R<bool> {
-        // Detail-only updates must not invalidate a cancellation while a job is running.
+    // A progress update cannot claim a job or change the UI cancellation token.
+    pub fn progress(&self, id: i64, revision: i64, detail: &str) -> R<bool> {
         Ok(self.0.execute(
-            "UPDATE jobs SET status=?1,detail=?2,rev=rev+(status<>?1)
-             WHERE id=?3 AND status IN ('等待中','执行中')",
-            params![status, detail, id],
+            "UPDATE jobs SET detail=? WHERE id=? AND rev=? AND status='执行中' AND reserved=0",
+            params![detail, id, revision],
         )? == 1)
+    }
+    pub fn running(&self, id: i64, revision: i64) -> R<bool> {
+        Ok(self.0.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND rev=? AND status='执行中' AND reserved=0)",
+            [id,revision],|r|r.get(0))?)
+    }
+    pub fn fail_run(&self, id: i64, revision: i64, reason: &str) -> R<bool> {
+        // A device claim advances the revision once more at admission.
+        let tx = self.0.unchecked_transaction()?;
+        let matched: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND
+            ((rev=?2 AND status='执行中') OR (rev=?2+1 AND status='应用中')))",
+            [id, revision],
+            |r| r.get(0),
+        )?;
+        let saved = matched && self.finish_job(id, JobOutcome::Failed, reason, now())?;
+        tx.commit()?;
+        Ok(saved)
     }
 
     pub fn due(&self, time: i64) -> R<Vec<String>> {
@@ -241,6 +291,7 @@ impl Store {
             } else {
                 tx.execute("UPDATE jobs SET status='已到时',rev=rev+1 WHERE id=?", [id])?;
             }
+            inbox::record(&tx, id, "提醒", &t)?;
             result.push(t);
         }
         tx.commit()?;
@@ -278,8 +329,8 @@ impl Store {
         let mut rows=self.list(
             "SELECT json_object('id',uid,'kind',kind,'text',txt,'title',coalesce(title,'' ),
                                 'due',due,'period',period,'status',status,'detail',substr(detail,1,800),'rev',rev,
-                                'run_model',run_model,'rule',json(rule),'device',json(device),'output_name',output_name,'files',json(files),'threshold',threshold,'readout',readout,'origin',origin,'chat',chat_id)
-             FROM jobs WHERE status IN ('等待中','执行中','取消中','已暂停','待核实','应用中') OR id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 100) ORDER BY id DESC",
+                                'run_model',run_model,'rule',json(rule),'device',json(device),'output_name',output_name,'files',json(files),'threshold',threshold,'readout',readout,'origin',origin,'chat',chat_id,'recoverable',EXISTS(SELECT 1 FROM document_drafts WHERE job=jobs.id) AND status IN ('失败','待核实'))
+             FROM jobs WHERE status IN ('等待中','执行中','取消中','已暂停','待核实','应用中') OR id IN (SELECT job FROM document_drafts) OR id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 100) ORDER BY id DESC",
         )?;
         for row in &mut rows {
             row["title"] = json!(title(field(row, "title"), field(row, "text")));
@@ -340,6 +391,7 @@ mod tests {
         assert_ne!(previous, s.job_key(2)?);
         let jobs = s.jobs()?;
         assert_eq!(jobs[0]["status"], "待核实");
+        assert_eq!(s.inbox()?[0]["kind"], "待核实");
         assert_eq!(jobs[0]["rev"], 1);
         assert_eq!(jobs[1]["title"], "喝水");
         assert_eq!(jobs[1]["rev"], 0);
@@ -388,12 +440,15 @@ mod tests {
     fn cancellation_and_deletion_win_against_late_worker_updates() -> R<()> {
         let s = Store::open(":memory:".as_ref())?;
         let id = s.job("后台任务", "原指令", 0, 0)?;
-        assert!(s.progress(id, "执行中", "准备中")?);
-        assert!(s.progress(id, "执行中", "步骤一")?);
+        let work = s.claim(now())?.unwrap();
+        assert_eq!(work.id, id);
+        s.start_work(&work)?;
+        assert!(s.progress(id, work.revision, "准备中")?);
+        assert!(s.progress(id, work.revision, "步骤一")?);
         assert!(s.edit_job(id, 1, "名称", None).is_err());
         assert!(s.delete_job(id, 1).is_err());
         s.cancel_job(id, Some(1))?;
-        assert!(!s.progress(id, "完成", "迟到的结果")?);
+        assert!(!s.progress(id, work.revision, "迟到的结果")?);
         assert!(s
             .edit_job(id, 2, "意外重启", Some((now() + 3600, 0)))
             .is_err());
@@ -405,7 +460,7 @@ mod tests {
         assert_eq!(job["status"], "已取消");
         assert_eq!(job["detail"], "停止后续步骤");
         s.delete_job(id, 3)?;
-        assert!(!s.progress(id, "完成", "迟到的结果")?);
+        assert!(!s.progress(id, work.revision, "迟到的结果")?);
         assert!(s.jobs()?.is_empty());
         Ok(())
     }

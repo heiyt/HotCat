@@ -1,6 +1,21 @@
 use super::*;
 use tiny_http::{Response, Server};
 
+#[test]
+fn stale_enrollment_cannot_restore_a_cleared_print() -> R<()> {
+    let a = test_app()?;
+    let epoch = a.voice.epoch();
+    a.voice.generation.fetch_add(1, SeqCst);
+    enroll(&a, epoch);
+    assert!(!a.live.lock().unwrap().enrolling);
+    assert!(save_enrollment(&a, epoch, vec![0.5]).is_err());
+    assert_eq!(a.db().setting()?["print"], json!([]));
+    assert_eq!(a.db().setting()?["identity"], "open");
+    save_enrollment(&a, epoch + 1, vec![0.5])?;
+    assert_eq!(a.db().setting()?["print"], json!([0.5]));
+    Ok(())
+}
+
 fn test_app() -> R<Arc<App>> {
     let d = db::Store::open(":memory:".as_ref())?;
     Ok(Arc::new(App::new(
@@ -11,24 +26,62 @@ fn test_app() -> R<Arc<App>> {
 }
 
 #[test]
+fn switching_engines_reuses_audio_and_rejects_stale_call_commands() -> R<()> {
+    let a = test_app()?;
+    let mut cfg = a.db().setting()?;
+    let (tx, rx) = mpsc::sync_channel(4);
+    let (audio, played) = Audio::<Cat>::simulated(vec![]);
+    let mut device = Some(worker::Device::simulated(audio)?);
+    let mut previous = 0;
+    for engine in ["classic", "seeduplex", "classic"] {
+        let epoch = a.voice.epoch();
+        cfg["engine"] = json!(engine);
+        tx.send(Control::Call(epoch - 1)).unwrap();
+        assert!(command(&rx, epoch).is_none());
+        let other = a.clone();
+        let switch = thread::spawn(move || {
+            for _ in 0..500 {
+                if other.live.lock().unwrap().ready {
+                    other.voice.generation.fetch_add(1, SeqCst);
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            other.voice.generation.fetch_add(1, SeqCst);
+            false
+        });
+        device.as_mut().unwrap().enqueue(&[100; 2400], 24000)?;
+        assert!(!session(&a, &cfg, epoch, &rx, &mut device)?);
+        assert!(switch.join().unwrap());
+        assert!(!device.as_ref().unwrap().playing());
+        assert!(played.load(SeqCst) > previous);
+        previous = played.load(SeqCst);
+        let mut live = a.live.lock().unwrap();
+        assert!(!live.active);
+        behavior::reset_status(&mut live);
+    }
+    Ok(())
+}
+
+#[test]
 fn long_spoken_reply_and_goodbye_fit_without_blocking_the_model() -> R<()> {
     let a = test_app()?;
-    let rev = a.rev.load(SeqCst);
+    let rev = a.sessions.current();
     let mut all = String::new();
     for i in 0..160 {
         let line = format!("{i}。{}", "说".repeat(100));
-        a.say(rev, &line, "neutral", 0)?;
+        a.voice.say(rev, &line, "neutral", 0)?;
         all.push_str(&line);
     }
-    a.finish(rev)?;
-    assert_eq!(a.tts.queued_text(), all);
-    assert_eq!(a.unsaid.load(SeqCst), 161);
+    a.voice.finish(rev)?;
+    assert_eq!(a.voice.queued_text(), all);
+    assert_eq!(a.voice.pending(), 161);
     let next = a.stop();
-    assert!(a.say(rev, "迟到的旧回复", "neutral", 0).is_err());
-    assert!(a.finish(rev).is_err());
-    assert_eq!(a.unsaid.load(SeqCst), 0);
-    a.say(next, "新回复", "happy", 45)?;
-    assert_eq!(a.tts.queued_text(), "新回复");
+    assert!(a.voice.say(rev, "迟到的旧回复", "neutral", 0).is_err());
+    assert!(a.voice.finish(rev).is_err());
+    assert_eq!(a.voice.pending(), 0);
+    a.voice.say(next, "新回复", "happy", 45)?;
+    assert_eq!(a.voice.queued_text(), "新回复");
     Ok(())
 }
 
@@ -65,8 +118,8 @@ fn late_transcript_cannot_cancel_a_text_turn_but_fresh_speech_can_interrupt() ->
         &json!({"chat_url":format!("http://{}",server.server_addr()),
         "chat_key":"fixture"}),
     )?;
-    let epoch = a.chat_epoch.load(SeqCst);
-    let recorded = a.rev.load(SeqCst);
+    let epoch = a.sessions.epoch();
+    let recorded = a.sessions.current();
     let typed = dialog::submit(
         &a,
         "文字提问",
@@ -75,13 +128,13 @@ fn late_transcript_cannot_cancel_a_text_turn_but_fresh_speech_can_interrupt() ->
         false,
     )?;
     let delayed = request(&server)?;
-    assert_eq!(a.chat_epoch.load(SeqCst), epoch);
+    assert_eq!(a.sessions.epoch(), epoch);
     assert_eq!(
         dialog::submit_voice(&a, "旧录音", Who::Owner, epoch, recorded)?,
         0
     );
-    assert_eq!(a.rev.load(SeqCst), typed);
-    assert!(a.live.lock().unwrap().busy);
+    assert_eq!(a.sessions.current(), typed);
+    assert!(a.sessions.busy());
     let spoken = dialog::submit_voice(&a, "新的补充", Who::Owner, epoch, typed)?;
     assert!(spoken > typed);
     let mut next = request(&server)?;
@@ -102,8 +155,8 @@ fn late_transcript_cannot_cancel_a_text_turn_but_fresh_speech_can_interrupt() ->
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(a.inflight.load(SeqCst), 0);
-    assert_eq!(a.rev.load(SeqCst), spoken);
-    assert_eq!(a.tts.queued_text(), "新的答复。");
+    assert_eq!(a.sessions.current(), spoken);
+    assert_eq!(a.voice.queued_text(), "新的答复。");
     Ok(())
 }
 
@@ -144,7 +197,7 @@ fn hung_up_asr_does_not_block_or_contaminate_next_call() -> R<()> {
 fn await_clip(a: &App) -> R<Clip> {
     let end = Instant::now() + Duration::from_secs(3);
     while Instant::now() < end {
-        if let Some(clip) = a.tts.take(a) {
+        if let Some(clip) = a.voice.take() {
             return Ok(clip);
         }
         thread::sleep(Duration::from_millis(5));
@@ -158,42 +211,44 @@ fn cancelled_synthesis_does_not_block_new_speech_or_drop_notifications() -> R<()
     let server = Server::http("127.0.0.1:0")?;
     a.db().patch(&json!({"voice":true,"notify":true,
         "tts_url":format!("http://{}",server.server_addr()),"tts_key":"fixture"}))?;
-    let app = a.clone();
-    let worker = thread::spawn(move || app.tts.synthesize(&app));
-    let rev = a.rev.load(SeqCst);
-    a.say(rev, "旧回复", "neutral", 0)?;
+    let voice = a.voice.clone();
+    let worker = thread::spawn(move || voice.synthesize());
+    let rev = a.sessions.current();
+    a.voice.say(rev, "旧回复", "neutral", 0)?;
     let slow = request(&server)?;
     a.live.lock().unwrap().active = true;
-    a.notice("提醒甲");
-    a.notice("提醒乙");
-    assert_eq!(a.unsaid.load(SeqCst), 1);
+    a.behavior
+        .post(&a.db(), "提醒甲", behavior::Priority::Update)?;
+    a.behavior
+        .post(&a.db(), "提醒乙", behavior::Priority::Update)?;
+    assert_eq!(a.voice.pending(), 1);
     let rev = a.stop();
-    a.say(rev, "新回复", "happy", 50)?;
-    a.finish(rev)?;
+    a.voice.say(rev, "新回复", "happy", 50)?;
+    a.voice.finish(rev)?;
     let wav = || Response::from_data(voice_core::audio::wav(&[130; 1600]));
     request(&server)?.respond(wav())?;
     let clip = await_clip(&a)?;
     assert_eq!(clip.speech.text, "新回复");
     assert_eq!(clip.sound?.1, 16000);
     assert!(await_clip(&a)?.speech.text.is_empty());
-    assert_eq!(a.unsaid.load(SeqCst), 0);
+    assert_eq!(a.voice.pending(), 0);
     slow.respond(wav())?;
     a.live.lock().unwrap().active = false;
-    a.tts.standby(&a, rev);
+    a.voice.standby(&a, rev);
     let interrupted = request(&server)?;
     let rev = a.stop();
     interrupted.respond(wav())?;
     for expected in ["提醒甲", "提醒乙"] {
-        a.tts.standby(&a, rev);
+        a.voice.standby(&a, rev);
         request(&server)?.respond(wav())?;
         let clip = await_clip(&a)?;
         assert_eq!(clip.speech.text, expected);
         assert_eq!(clip.speech.rev, rev);
         assert!(clip.sound.is_ok());
     }
-    a.tts.standby(&a, rev);
-    assert_eq!(a.unsaid.load(SeqCst), 0);
-    assert!(a.tts.take(&a).is_none());
+    a.voice.standby(&a, rev);
+    assert_eq!(a.voice.pending(), 0);
+    assert!(a.voice.take().is_none());
     a.stop_service.store(true, SeqCst);
     worker.join().unwrap();
     Ok(())
@@ -209,9 +264,10 @@ fn no_deferred_speech_when_voice_or_notifications_are_off_or_realtime() -> R<()>
         json!({"engine":"classic","tts_key":""}),
     ] {
         a.db().patch(&settings)?;
-        a.notice("只在网页显示");
-        a.tts.standby(&a, a.rev.load(SeqCst));
-        assert_eq!(a.unsaid.load(SeqCst), 0);
+        a.behavior
+            .post(&a.db(), "只在网页显示", behavior::Priority::Update)?;
+        a.voice.standby(&a, a.sessions.current());
+        assert_eq!(a.voice.pending(), 0);
         assert_eq!(a.live.lock().unwrap().notice, "只在网页显示");
     }
     Ok(())
@@ -281,7 +337,7 @@ fn cam_reference_only() -> R<()> {
     let net = Some(Speaker::reference_for_test(&path, &pcm)?);
     let cfg = json!({"identity":"identify"});
     assert_eq!(identity::classify(&cfg, &net, &pcm)?, Who::Owner);
-    assert_eq!(identity::classify(&cfg, &net, &pcm[..320])?, Who::Unknown);
+    assert_eq!(identity::classify(&cfg, &net, &pcm[..320])?, Who::Guest);
     assert_eq!(
         identity::classify(&json!({"identity":"open"}), &net, &pcm)?,
         Who::Guest
@@ -308,5 +364,35 @@ fn hangup_discards_speaker_tail_and_starts_a_fresh_wake_window() -> R<()> {
             assert!(!wake.feed(&[0; 320]).map_err(|e| e.to_string())?);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn failure_in_a_story_stops_later_segments_without_blocking_next_turn() -> R<()> {
+    let a = test_app()?;
+    let server = Server::http("127.0.0.1:0")?;
+    a.db()
+        .patch(&json!({"tts_url":format!("http://{}",server.server_addr()),"tts_key":"fixture"}))?;
+    let voice = a.voice.clone();
+    let worker = thread::spawn(move || voice.synthesize());
+    let rev = a.sessions.current();
+    a.voice.say(rev, &"故事".repeat(200), "neutral", 0)?;
+    request(&server)?.respond(Response::from_data(voice_core::audio::wav(&[30; 1600])))?;
+    request(&server)?.respond(Response::empty(502))?;
+    assert!(await_clip(&a)?.sound.is_ok());
+    assert!(await_clip(&a)?
+        .sound
+        .unwrap_err()
+        .to_string()
+        .contains("第 2 段"));
+    a.voice.say(rev, "尾段", "happy", 20)?;
+    assert_eq!(a.voice.pending(), 0);
+    assert!(server.recv_timeout(Duration::from_millis(100))?.is_none());
+    let next = a.stop();
+    a.voice.say(next, "新一轮", "neutral", 0)?;
+    request(&server)?.respond(Response::from_data(voice_core::audio::wav(&[30; 1600])))?;
+    assert_eq!(await_clip(&a)?.speech.text, "新一轮");
+    a.stop_service.store(true, SeqCst);
+    worker.join().unwrap();
     Ok(())
 }

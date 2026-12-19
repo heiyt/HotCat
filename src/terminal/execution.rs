@@ -2,7 +2,7 @@ use super::*;
 use crate::tools::permissions::workspace_input;
 
 pub fn summary(a: &App) -> V {
-    let slot = a.review.lock().unwrap();
+    let slot = a.access.review.lock().unwrap();
     slot.as_ref()
         .filter(|r| r.active())
         .map(|r| json!({"name":r.name,"running":r.stage==Stage::Running,"ticket":r.ticket}))
@@ -29,16 +29,16 @@ pub fn web(a: &Arc<App>, x: &V) -> R<V> {
     )?;
     let a = a.clone();
     thread::spawn(move || {
-        let _runner = a.runner.lock().unwrap();
+        let _runner = a.access.runner.lock().unwrap();
         // request_script only created the review. Record the actual run separately,
         // including errors, interrupted reviews, and failures to publish attachments.
         let mut audit = None;
         // A review can wait behind another run. Recheck after the wait, and
         // derive access from the stored identity, never the preview label.
-        let inputs = (|| -> R<bool> {
+        let inputs = (|| -> R<_> {
             let _guard = a.dispatch.lock().unwrap();
             let d = a.db();
-            let slot = a.review.lock().unwrap();
+            let slot = a.access.review.lock().unwrap();
             let r = slot
                 .as_ref()
                 .filter(|r| {
@@ -50,10 +50,17 @@ pub fn web(a: &Arc<App>, x: &V) -> R<V> {
                 return Err("权限或会话已变更".into());
             }
             audit = Some(d.begin_tool(r.chat, 0, r.who, "script_run")?);
-            Ok(workspace_input(&cfg, r.who))
+            Ok((
+                workspace_input(&cfg, r.who),
+                r.who,
+                a.access.script_version(r.who),
+            ))
         })();
-        let result = inputs.and_then(|read| {
-            sandbox::run(&a, field(&p, "source").into(), read).map(|out| (out, read))
+        let result = inputs.and_then(|(read, who, version)| {
+            sandbox::run(&a, field(&p, "source").into(), read, || {
+                a.access.script_version(who) == version
+            })
+            .map(|out| (out, read))
         });
         let _guard = a.dispatch.lock().unwrap();
         let d = a.db();
@@ -64,7 +71,7 @@ pub fn web(a: &Arc<App>, x: &V) -> R<V> {
                 }
             }
         };
-        let mut slot = a.review.lock().unwrap();
+        let mut slot = a.access.review.lock().unwrap();
         let Some(r) = slot
             .as_mut()
             .filter(|r| r.ticket == field(&p, "ticket") && r.stage == Stage::Running)
@@ -132,11 +139,13 @@ pub fn automatic(
     rev: u64,
     expected_digest: Option<&str>,
 ) -> R<(String, Option<db::AttachmentNotice>)> {
-    let _runner = a.runner.try_lock().map_err(|_| "脚本执行中")?;
+    let _runner = a.access.runner.try_lock().map_err(|_| "脚本执行中")?;
+    let version = a.access.script_version(who);
+    let current = || a.access.script_version(who) == version && a.sessions.current() == rev;
     let validate = || -> R<bool> {
         let d = a.db();
         let c = d.setting()?;
-        if a.rev.load(SeqCst) != rev
+        if !current()
             || !enabled(&c, who)
             || c["script_mode"] != "auto"
             || chat <= 0
@@ -151,7 +160,7 @@ pub fn automatic(
     if (!read && expected_digest.is_none()) || expected_digest.is_some_and(|hash| hash != digest) {
         return Err("本轮未创建该脚本或脚本已变化，未自动运行".into());
     }
-    let out = sandbox::run(a, body, read)?;
+    let out = sandbox::run(a, body, read, current)?;
     let _guard = a.dispatch.lock().unwrap();
     if !validate()? && read {
         return Err("工作区读取权限已变更".into());

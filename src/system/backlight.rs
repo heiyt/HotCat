@@ -10,7 +10,7 @@ fn session_call(cmd: &mut Command) -> R<String> {
     }
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
-fn set_by_session(device: &str, target: i64) -> R<()> {
+fn session_path() -> R<String> {
     let uid = fs::metadata("/proc/self")?.uid().to_string();
     let sid = session_call(Command::new("loginctl").args([
         "show-user",
@@ -37,11 +37,34 @@ fn set_by_session(device: &str, target: i64) -> R<()> {
         .nth(1)
         .filter(|s| s.starts_with("/org/freedesktop/login1/session/"))
         .ok_or("无法定位图形会话")?;
+    Ok(path.into())
+}
+pub(super) fn probe() -> R<String> {
+    let root = fs::read_dir("/sys/class/backlight")?
+        .next()
+        .ok_or("没有检测到背光设备")??
+        .path();
+    let level = fs::read_to_string(root.join("max_brightness"))?
+        .trim()
+        .parse::<u32>()?;
+    if level == 0 {
+        return Err("背光上限无效".into());
+    }
+    let name = root.join("brightness");
+    fs::read_to_string(&name)?;
+    if fs::OpenOptions::new().write(true).open(name).is_ok() {
+        return Ok("Linux backlight".into());
+    }
+    session_path()?;
+    Ok("login1 会话，执行时确认权限".into())
+}
+fn set_by_session(device: &str, target: i64) -> R<()> {
+    let path = session_path()?;
     session_call(Command::new("busctl").args([
         "--system",
         "call",
         "org.freedesktop.login1",
-        path,
+        &path,
         "org.freedesktop.login1.Session",
         "SetBrightness",
         "ssu",

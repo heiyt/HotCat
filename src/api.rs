@@ -1,6 +1,7 @@
 use super::*;
 use std::io::Read;
 mod files;
+mod settings;
 
 fn job_revision(value: &V) -> R<i64> {
     value
@@ -17,7 +18,7 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
     let id = match (op, x["id"].as_str()) {
         (
             "change_plan" | "pause_job" | "resume_job" | "job_events" | "edit_job" | "delete_job"
-            | "cancel",
+            | "recover_document" | "cancel",
             Some(key),
         ) => a.db().resolve_job(key)?.unwrap_or(0),
         _ => id,
@@ -33,15 +34,32 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
                     .unwrap_or_default()
                     .as_nanos()
             });
-            let rev = format!(
-                "{instance}-{}-{}",
-                d.0.total_changes(),
-                a.guest.lock().unwrap().revision
+            let mut v = {
+                let live = a.live.lock().unwrap();
+                let mut v = json!({"live":*live,"version":env!("CARGO_PKG_VERSION")});
+                v["live"]["tone"] = json!(live.tone.get(std::time::Instant::now()));
+                v
+            };
+            let rev = a.sessions.snapshot(
+                &mut v,
+                format!("{instance}-{}", d.0.total_changes()),
+                op == "state",
+                &x["since"],
             );
-            let mut v = json!({"live":*a.live.lock().unwrap(),"revision":rev,"version":env!("CARGO_PKG_VERSION")});
+            // Approvals can appear or expire without changing the DB revision.
+            // Voice polling only needs the banner, never a command or a PIN.
+            let host = terminal::host::summary(a);
+            let review = terminal::summary(a);
+            v["pendingApproval"] = if !host.is_null() {
+                json!("host")
+            } else if review["running"] == false {
+                json!("script")
+            } else {
+                V::Null
+            };
             if op == "state" {
-                v["hostRequest"] = terminal::host::summary(a);
-                v["review"] = terminal::summary(a);
+                v["hostRequest"] = host;
+                v["review"] = review;
             }
             if x["since"] == rev {
                 v["unchanged"] = json!(true);
@@ -56,30 +74,25 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
                     "SELECT json_object('id',id,'title',title) FROM chats ORDER BY id DESC",
                 )?);
                 let messages = d.timeline(active, 200)?;
-                v["messages"] = V::Array(a.guest.lock().unwrap().merge(messages));
+                v["messages"] = V::Array(a.sessions.timeline(messages));
                 v["memories"] = V::Array(d.memories()?);
                 v["jobs"] = V::Array(d.jobs()?);
+                v["goals"] = V::Array(d.goals()?);
+                v["inbox"] = V::Array(d.inbox()?);
                 v["recentTools"] = V::Array(d.recent_tools(20)?);
             }
             return Ok(v);
         }
         "host_decide" => return terminal::host::decide(a, &x),
         "review_source" | "review_run" | "review_deny" => return terminal::web(a, &x),
-        "file_catalog" | "file_preview" | "file_save_reply" => return files::request(a, op, &x),
-        "versions" => {
-            let _guard = a.file_lock.lock().unwrap();
-            let p = a.files.join(".versions");
-            return Ok(json!(if p.exists() {
-                workspace::list(&p)?
-            } else {
-                vec![]
-            }));
+        "file_catalog" | "file_preview" | "file_save_reply" | "versions" | "restore" => {
+            return files::request(a, op, &x);
         }
-        "restore" => {
-            let _guard = a.file_lock.lock().unwrap();
-            workspace::restore(&a.files, field(&x, "version"), field(&x, "name"))?;
+        "system" => {
+            let mut info = tools::info();
+            info["capabilities"] = a.capabilities.snapshot();
+            return Ok(info);
         }
-        "system" => return Ok(tools::info()),
         "chat" | "task" => {
             let active = x
                 .get("active")
@@ -95,28 +108,25 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             return Ok(json!({"ok":true,"turn":turn}));
         }
         "chat_result" => {
+            let _guard = a.dispatch.lock().unwrap();
             let d = a.db();
-            let l = a.live.lock().unwrap();
-            if x["turn"].as_u64() != Some(l.turn) {
-                return Err("本轮已被中断或聊天已切换".into());
-            }
-            if l.busy {
+            let turn = x["turn"].as_u64().ok_or("缺少消息编号")?;
+            let Some(id) = a.sessions.result(turn)? else {
                 return Ok(json!({"done":false}));
-            }
-            let Some(id) = l.text_reply else {
-                return Err(if l.error.is_empty() {
-                    "本轮没有文字回复".into()
-                } else {
-                    l.error.clone().into()
-                });
             };
-            drop(l);
             let answer: String = d.0.query_row(
                 "SELECT txt FROM msg WHERE id=? AND chat=? AND role='assistant'",
                 rusqlite::params![id, d.active()?],
                 |r| r.get(0),
             )?;
             return Ok(json!({"done":true,"text":dialog::history_text(&answer)}));
+        }
+        "edit_queued" | "cancel_queued" => {
+            let _guard = a.dispatch.lock().unwrap();
+            let turn = x["turn"].as_u64().ok_or("缺少排队编号")?;
+            let old = x["previous"].as_str().ok_or("请核对排队内容")?;
+            a.sessions
+                .edit(turn, old, (op == "edit_queued").then_some(txt))?;
         }
         "stop" => {
             let _guard = a.dispatch.lock().unwrap();
@@ -125,22 +135,8 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
         "select" | "delete_chat" => {
             let _g = a.dispatch.lock().unwrap();
             let d = a.db();
-            let current = d.active()?;
-            if op == "select" {
-                if id == 0 || id != current {
-                    d.select(id)?;
-                    a.reset_chat();
-                }
-            } else {
-                let tx = d.0.unchecked_transaction()?;
-                if current == id {
-                    d.select(0)?;
-                }
-                tx.execute("DELETE FROM chats WHERE id=?", [id])?;
-                tx.commit()?;
-                if current == id {
-                    a.reset_chat();
-                }
+            if crate::session::select(&d, id, op == "delete_chat")? {
+                a.reset_chat();
             }
         }
         "rename" => {
@@ -155,16 +151,58 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
                 return Err("聊天已删除，请刷新列表".into());
             }
         }
+        "add_goal" => {
+            a.db().add_goal(
+                txt,
+                field(&x, "next").trim(),
+                x["delay"].as_i64().ok_or("请选择跟进时间")?,
+                field(&x, "job"),
+            )?;
+        }
+        "goal_action" => {
+            a.db()
+                .goal_action(id, job_revision(&x["rev"])?, field(&x, "action"))?;
+        }
+        "recall_preview" => {
+            if txt.is_empty() || txt.len() > 1200 {
+                return Err("请输入简短问题".into());
+            }
+            return Ok(V::Array(a.db().recall_with_context(txt, "")?));
+        }
+        "older_memories" => {
+            let time = x["time"].as_i64().ok_or("缺少记忆时间")?;
+            return Ok(V::Array(a.db().older_memories(time, id)?));
+        }
         "remember" => {
             let d = a.db();
             if id == 0 {
-                d.remember(txt)?
+                d.save_memory(txt, "manual", &x)?
+            } else if x.get("rev").is_some() {
+                d.edit_memory(id, txt, &x)?;
             } else {
-                d.correct_memory(id, x["previous"].as_str(), txt)?;
+                let previous = x
+                    .get("previous")
+                    .map(|v| v.as_str().ok_or("原记忆无效"))
+                    .transpose()?;
+                d.correct_memory(id, previous, txt)?;
             }
         }
         "forget" => {
-            a.db().0.execute("DELETE FROM memories WHERE id=?", [id])?;
+            let previous = x
+                .get("previous")
+                .map(|v| v.as_str().ok_or("原记忆无效"))
+                .transpose()?;
+            let rev = x
+                .get("rev")
+                .map(|v| v.as_i64().ok_or("记忆版本无效"))
+                .transpose()?;
+            let deleted = a.db().0.execute(
+                "DELETE FROM memories WHERE owner='owner' AND id=?1 AND (?2 IS NULL OR txt=?2) AND (?3 IS NULL OR rev=?3)",
+                rusqlite::params![id, previous,rev],
+            )?;
+            if (previous.is_some() || rev.is_some()) && deleted == 0 {
+                return Err("记忆已变化，请刷新后核对".into());
+            }
         }
         "create_plan" => {
             let p: db::Plan = serde_json::from_value(x.clone())?;
@@ -183,6 +221,7 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             a.db()
                 .switch_plan(id, Some(job_revision(&x["rev"])?), op == "resume_job")?
         }
+        "ack_notice" => a.db().ack_notice(field(&x, "token"))?,
         "job_events" => return Ok(V::Array(a.db().job_events(id)?)),
         "remind" => {
             let due = x["due"]
@@ -207,6 +246,11 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             a.db()
                 .edit_job(id, job_revision(&x["rev"])?, txt, schedule)?;
         }
+        "recover_document" => {
+            let d = a.db();
+            let _files = a.file_lock.lock().unwrap();
+            d.recover_document(id, job_revision(&x["rev"])?, &a.files)?;
+        }
         "delete_job" => a.db().delete_job(id, job_revision(&x["rev"])?)?,
         "cancel" => {
             // Older clients only sent the ID.
@@ -221,16 +265,21 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             if cfg["voice"] != true {
                 cfg["voice"] = json!(true);
                 d.save(&cfg)?;
-                a.settings.fetch_add(1, SeqCst);
+                a.voice.reload(&a.live);
             }
         }
         "settings" => {
             let _guard = a.dispatch.lock().unwrap();
-            a.db().patch(&x["value"])?;
-            a.reset_chat();
-            a.settings.fetch_add(1, SeqCst);
+            let (before, after) = {
+                let d = a.db();
+                let before = d.setting()?;
+                d.patch(&x["value"])?;
+                (before, d.setting()?)
+            };
+            settings::apply(a, &before, &after);
         }
         "call" | "hang" | "enroll" => {
+            let _guard = a.dispatch.lock().unwrap();
             if op == "enroll" && a.db().setting()?["engine"] == "seeduplex" {
                 return Err("纯豆包始终按访客处理，请切回经典模式后录入声纹".into());
             }
@@ -240,13 +289,11 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             if op == "call" && a.db().setting()?["voice"] != true {
                 return Err("请先开启麦克风".into());
             }
-            a.audio
-                .try_send(match op {
-                    "call" => voice::Control::Call,
-                    "hang" => voice::Control::Hang,
-                    _ => voice::Control::Enroll,
-                })
-                .map_err(|_| "音频服务暂不可用")?;
+            a.voice.send(match op {
+                "call" => voice::Control::Call,
+                "hang" => voice::Control::Hang,
+                _ => voice::Control::Enroll,
+            })?;
         }
         "clear_print" => {
             let _guard = a.dispatch.lock().unwrap();
@@ -255,25 +302,87 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             cfg["identity"] = json!("open");
             cfg["print"] = json!([]);
             d.save(&cfg)?;
-            a.reset_chat();
-            a.settings.fetch_add(1, SeqCst);
+            drop(d);
+            a.access.revoke(false, false, true);
+            a.invalidate_capture();
         }
         _ => return Err("未知操作".into()),
     }
     Ok(json!({"ok":true}))
 }
+// A fast restart may briefly overlap the previous listener's teardown.
+// Retry only the configured address, before opening the database or recovering jobs.
+pub fn listen(addr: &str) -> R<tiny_http::Server> {
+    use std::{io::ErrorKind, net::TcpListener};
+    for backoff in [50, 100, 200, 400] {
+        match TcpListener::bind(addr) {
+            Ok(socket) => return tiny_http::Server::from_listener(socket, None),
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {
+                eprintln!("本机端口占用，{backoff} 毫秒后重试");
+                thread::sleep(Duration::from_millis(backoff));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    tiny_http::Server::from_listener(TcpListener::bind(addr)?, None)
+}
+
 pub fn serve(a: Arc<App>, server: tiny_http::Server, token: &str, addr: &str) -> R<()> {
-    use tiny_http::{Header, Method, Response};
-    let auth = format!("Bearer {token}");
-    let mut pairing = mobile::Pairing::default();
-    let mobile_host = std::env::var("HOTCAT_HTTPS_HOST")
-        .ok()
-        .filter(|h| !h.is_empty());
-    let origin = format!("https://{}", mobile_host.as_deref().unwrap_or_default());
+    let listener = Listener {
+        app: a.clone(),
+        auth: format!("Bearer {token}"),
+        addr: addr.to_owned(),
+        mobile_host: std::env::var("HOTCAT_HTTPS_HOST")
+            .ok()
+            .filter(|h| !h.is_empty()),
+        commands: Mutex::default(),
+    };
+    let listener = Arc::new(listener);
+    let (tx, rx) = mpsc::sync_channel::<tiny_http::Request>(16);
+    let rx = Arc::new(Mutex::new(rx));
+    for index in 0..4 {
+        let queue = rx.clone();
+        let server = listener.clone();
+        thread::Builder::new()
+            .name(format!("http-{index}"))
+            .spawn(move || loop {
+                let next = queue.lock().unwrap().recv();
+                let Ok(request) = next else { return };
+                server.handle(request);
+            })?;
+    }
+    drop(rx);
     while !a.stop_service.load(SeqCst) {
-        let Some(mut req) = server.recv_timeout(Duration::from_millis(250))? else {
-            continue;
-        };
+        if let Some(req) = server.recv_timeout(Duration::from_millis(250))? {
+            match tx.try_send(req) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(req)) => {
+                    let _ = req.respond(tiny_http::Response::empty(503));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return Err("网页服务线程已退出".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+// Read bodies and write responses outside the command gate. Pairing, revocation
+// and admission remain serialized, including requests from different clients.
+struct Listener {
+    app: Arc<App>,
+    auth: String,
+    addr: String,
+    mobile_host: Option<String>,
+    commands: Mutex<mobile::Pairing>,
+}
+impl Listener {
+    fn handle(&self, mut req: tiny_http::Request) {
+        use tiny_http::{Header, Method, Response};
+        let a = &self.app;
+        let addr = self.addr.as_str();
+        let auth = self.auth.as_str();
+        let mobile_host = &self.mobile_host;
+        let origin = format!("https://{}", mobile_host.as_deref().unwrap_or_default());
         let header = |k: &str| {
             req.headers()
                 .iter()
@@ -284,6 +393,7 @@ pub fn serve(a: Arc<App>, server: tiny_http::Server, token: &str, addr: &str) ->
         let host = header("Host");
         let phone = Some(host) == mobile_host.as_deref() && header("X-Forwarded-Proto") == "https";
         let mut cookie = None;
+        let mut subscribe = false;
         let (code, body, mime) =
             if !phone && host != addr && host != addr.replace("127.0.0.1", "localhost") {
                 (403, "Host denied".to_string(), "text/plain")
@@ -300,6 +410,8 @@ pub fn serve(a: Arc<App>, server: tiny_http::Server, token: &str, addr: &str) ->
                                 include_str!("../web/files.js"),
                                 "\n",
                                 include_str!("../web/tasks.js"),
+                                "\n",
+                                include_str!("../web/memory.js"),
                                 "\n",
                                 include_str!("../web/app.js")
                             ),
@@ -321,8 +433,15 @@ pub fn serve(a: Arc<App>, server: tiny_http::Server, token: &str, addr: &str) ->
                     !phone && header("Origin").is_empty() && header("Sec-Fetch-Site").is_empty();
                 let mut status = 200;
                 let data: R<V> = serde_json::from_reader(req.as_reader().take(65537))
-                    .map_err(Into::into)
+                    .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
+                        if err.is_eof() {
+                            "请求传输中断，消息未提交，请重新发送".into()
+                        } else {
+                            "请求格式无效，请刷新页面后重试".into()
+                        }
+                    })
                     .and_then(|v: V| {
+                        let mut pairing = self.commands.lock().unwrap();
                         if phone {
                             let result =
                                 mobile::authorize(&a.db(), &mut pairing, &cookies, &v, db::now());
@@ -343,7 +462,7 @@ pub fn serve(a: Arc<App>, server: tiny_http::Server, token: &str, addr: &str) ->
                                     return pairing.issue(db::now())
                                 }
                                 "revoke-phones" => {
-                                    pairing = mobile::Pairing::default();
+                                    *pairing = mobile::Pairing::default();
                                     a.db().0.execute("DELETE FROM mobile", [])?;
                                     return Ok(json!({"ok":true}));
                                 }
@@ -364,11 +483,31 @@ pub fn serve(a: Arc<App>, server: tiny_http::Server, token: &str, addr: &str) ->
                                 return Err("请通过本机终端或 SSH 确认脚本".into());
                             }
                             if v["op"] == "script_run_cli" {
-                                return terminal::web(&a, &v);
+                                return terminal::web(a, &v);
                             }
-                            return terminal::local(&a, &v);
+                            return terminal::local(a, &v);
                         }
-                        request(&a, v)
+                        let op = field(&v, "op");
+                        if op == "events" {
+                            subscribe = true;
+                            return Ok(V::Null);
+                        }
+                        let transient = matches!(
+                            op,
+                            "chat"
+                                | "edit_queued"
+                                | "cancel_queued"
+                                | "stop"
+                                | "host_decide"
+                                | "call"
+                                | "hang"
+                                | "enroll"
+                        );
+                        let reply = request(a, v);
+                        if transient {
+                            a.events.signal();
+                        }
+                        reply
                     });
                 (
                     status,
@@ -379,6 +518,12 @@ pub fn serve(a: Arc<App>, server: tiny_http::Server, token: &str, addr: &str) ->
             } else {
                 (403, "denied".to_string(), "text/plain")
             };
+        if subscribe {
+            if let Err(e) = a.events.subscribe(req) {
+                a.error(format!("无法订阅状态 · {e}"));
+            }
+            return;
+        }
         let mut r = Response::from_string(body).with_status_code(code);
         for (k,v) in [("Content-Type",mime),("Cache-Control","no-store"),("X-Frame-Options","DENY"),("Content-Security-Policy","default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")]{
 r.add_header(Header::from_bytes(k,v).unwrap());}
@@ -387,7 +532,6 @@ r.add_header(Header::from_bytes(k,v).unwrap());}
         }
         let _ = req.respond(r);
     }
-    Ok(())
 }
 mod cli;
 pub use cli::cli;

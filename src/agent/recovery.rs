@@ -3,7 +3,7 @@
 use crate::terminal::host::Kind;
 
 #[derive(Default)]
-pub(super) enum CommandState {
+pub(crate) enum CommandState {
     #[default]
     Idle,
     First(Kind),

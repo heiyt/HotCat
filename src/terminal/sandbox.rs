@@ -139,7 +139,8 @@ fn drain(pipe: impl Read + Send + 'static) -> thread::JoinHandle<std::io::Result
     })
 }
 
-pub fn run(a: &App, source: String, inputs: bool) -> R<ResultText> {
+pub fn run(a: &App, source: String, inputs: bool, current: impl Fn() -> bool) -> R<ResultText> {
+    let cancelled = || !current() || a.stop_service.load(SeqCst);
     use base64::{engine::general_purpose::STANDARD, Engine};
     // Copy visible regular files only. No host path is writable or mounted.
     let mut data = Vec::new();
@@ -161,12 +162,18 @@ pub fn run(a: &App, source: String, inputs: bool) -> R<ResultText> {
         }
     }
     let payload = serde_json::to_vec(&(source, data))?;
-    let mut child = isolated()?
+    let mut command = isolated()?;
+    let guard = a.dispatch.lock().unwrap();
+    if cancelled() {
+        return Err("隔离脚本已取消，未启动".into());
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "无法启动隔离环境，未在主机直接运行脚本")?;
+    drop(guard);
     let mut input = child.stdin.take().unwrap();
     let write = thread::spawn(move || input.write_all(&payload));
     let output = child.stdout.take().unwrap();
@@ -182,13 +189,16 @@ pub fn run(a: &App, source: String, inputs: bool) -> R<ResultText> {
     let exit = loop {
         match child.try_wait() {
             Ok(Some(exit)) => break exit,
-            Ok(None) if start.elapsed() < Duration::from_secs(10) => {
+            Ok(None) if !cancelled() && start.elapsed() < Duration::from_secs(10) => {
                 thread::sleep(Duration::from_millis(20))
             }
             result => {
                 let _ = child.kill();
                 let _ = child.wait();
                 result?;
+                if cancelled() {
+                    return Err("权限已变更或脚本已取消，未导出文件".into());
+                }
                 return Err("隔离脚本超时，已停止".into());
             }
         }
