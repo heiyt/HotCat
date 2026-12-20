@@ -18,7 +18,7 @@ pub fn spawn(app: Arc<App>) {
         let mut tick = 0u64;
         let mut events = conditions::events::Watcher::default();
         while !app.stop_service.load(SeqCst) {
-            if let Err(e) = poll(&app, tick, &mut events) {
+            if let Err(e) = poll(&app, tick, &mut events, db::now()) {
                 app.error(format!("任务调度异常 · {e}"));
             }
             tick = tick.wrapping_add(1);
@@ -27,10 +27,11 @@ pub fn spawn(app: Arc<App>) {
     });
 }
 
-fn poll(a: &Arc<App>, tick: u64, events: &mut conditions::events::Watcher) -> R<()> {
-    let now = db::now();
-    if now < 1_704_067_200 {
-        return Err("设备时间异常，请先同步系统时间".into());
+fn poll(a: &Arc<App>, tick: u64, events: &mut conditions::events::Watcher, now: i64) -> R<()> {
+    let paused = clock::invalid(now);
+    a.emit(Event::ClockPaused(paused));
+    if paused {
+        return Ok(());
     }
     let due = a.db().due(now)?;
     if !due.is_empty() {
@@ -102,6 +103,31 @@ fn poll(a: &Arc<App>, tick: u64, events: &mut conditions::events::Watcher) -> R<
             failed(a, id, revision, &e.to_string());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn clock_recovery_resumes_once_and_preserves_unrelated_errors() -> R<()> {
+    let store = db::Store::open(":memory:".as_ref())?;
+    let due = db::now() + 600;
+    store.job("提醒", "校时测试", due, 0)?;
+    let app = Arc::new(App::new(store, PathBuf::new(), mpsc::sync_channel(1).0));
+    let mut events = conditions::events::Watcher::default();
+    poll(&app, 0, &mut events, 1_501_923_605)?;
+    assert!(app.live.lock().unwrap().flow.clock_paused);
+    assert!(app.live.lock().unwrap().error.is_empty());
+    app.error("其他错误");
+    let sequence = app.live.lock().unwrap().flow.sequence;
+    poll(&app, 1, &mut events, 1_704_067_199)?;
+    assert_eq!(app.live.lock().unwrap().flow.sequence, sequence);
+    assert!(app.db().inbox()?.is_empty());
+    poll(&app, 2, &mut events, due)?;
+    poll(&app, 3, &mut events, due + 1)?;
+    assert!(!app.live.lock().unwrap().flow.clock_paused);
+    assert_eq!(app.live.lock().unwrap().error, "其他错误");
+    let inbox = app.db().inbox()?;
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0]["count"], 1);
     Ok(())
 }
 

@@ -1,8 +1,8 @@
 #!/bin/bash
 # Run from a native, ordinary Linux account. Never stop an existing service here.
 set -euo pipefail
-if [[ $# != 1 && ( $# != 3 || $2 != --usb ) ]]; then
-    echo 'usage: bash tests/board_audio.sh ./hotcat [--usb CARD_ID]' >&2
+if [[ $# != 1 && ( $# != 3 || ( $2 != --usb && $2 != --card ) ) ]]; then
+    echo 'usage: bash tests/board_audio.sh ./hotcat [--usb CARD_ID | --card CARD_ID]' >&2
     exit 2
 fi
 bin=$(realpath -e -- "$1")

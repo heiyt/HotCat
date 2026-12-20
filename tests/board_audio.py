@@ -1,5 +1,5 @@
-"""Native Linux only. Run via bash tests/board_audio.sh ./hotcat [--usb CARD].
-The default uses ALSA null. --usb CARD is opt-in and requires both PCM endpoints to be idle.
+"""Native Linux only. Run via bash tests/board_audio.sh ./hotcat [--usb CARD | --card CARD].
+The default uses ALSA null. Both physical modes require idle duplex PCM endpoints.
 No recorded samples, credentials or model output are written to the report.
 """
 import os
@@ -77,11 +77,62 @@ def recovery(pid):
     reminder = time.monotonic() - start
     f.wait(lambda: not f.api('status')['live']['ready'], 6)
     f.wait(lambda: ready() and pid not in workers(), 16)
+    flow = f.api('status')['live']['flow']
+    assert flow['audio_faults'] == flow['audio_recoveries'] == 1
+    assert flow['audio_last_recovery_ms'] is not None and flow['audio_retry_ms'] is None
     print('PASS worker stall: text %.2fs, reminder %.2fs, new worker %.2fs' %
           (elapsed, reminder, time.monotonic() - start), flush=True)
 
 
-def exercise(card, model):
+def disable_during_stall():
+    # Deliberately freeze only our virtual, isolated PCM worker, never a real card.
+    assert ready()
+    pid, = workers()
+    before = f.api('status')['live']['flow']
+    os.kill(pid, signal.SIGSTOP)
+    f.wait(lambda: '\nState:\tT' in Path(f'/proc/{pid}/status').read_text(), 1)
+    time.sleep(.25)  # let capture enter a read that cannot finish
+    start = time.monotonic()
+    f.api('settings', value={'voice': False})
+    f.wait(lambda: not Path(f'/proc/{pid}').exists(), 10)
+    elapsed = time.monotonic() - start
+    live = f.api('status')['live']
+    print('Stopped while blocked: %.2fs, stale error=%s, faults %d -> %d' %
+          (elapsed, bool(live['audio_error']), before['audio_faults'], live['flow']['audio_faults']),
+          flush=True)
+    assert not live['ready'] and not live['audio_error'] and not workers()
+    assert elapsed < 4, 'Disable should not wait for the 4s IPC timeout'
+    assert live['flow']['audio_faults'] == before['audio_faults']
+    f.api('settings', value={'voice': True})
+    f.wait(ready, 12)
+    assert f.api('status')['live']['flow']['audio_recoveries'] == before['audio_recoveries']
+    print('PASS late driver failures cannot overwrite a disabled microphone', flush=True)
+
+
+def reconnect(cfg):
+    # Use an invalid default PCM in the isolated test directory to represent
+    # removal. Restore only the null device, then request an early retry.
+    f.api('settings', value={'voice': False})
+    f.wait(lambda: not workers())
+    cfg.write_text('pcm.!default { type hotcat_missing_pcm }\n')
+    f.api('settings', value={'voice': True})
+    f.wait(lambda: (f.api('status')['live']['flow']['audio_retry_ms'] or 0) >= 4000, 12)
+    before = f.api('status')['live']['flow']
+    assert not before['audio_driver_wait']
+    assert 'error' in f.request_json('call')
+    cfg.write_text('pcm.!default { type null }\n')
+    f.api('retry_audio')
+    f.wait(ready, 10)
+    after = f.api('status')['live']['flow']
+    assert after['audio_faults'] == before['audio_faults']
+    assert after['audio_recoveries'] == before['audio_recoveries'] + 1
+    assert after['audio_retry_ms'] is None
+    assert 'error' in f.request_json('retry_audio')
+    assert not f.api('status')['live']['active']
+    print('PASS missing device, backoff, manual retry, no extra reopen', flush=True)
+
+
+def exercise(card, model, usb_only=False):
     index = None
     cfg = f.root / 'asound.conf'
     if card:
@@ -90,8 +141,9 @@ def exercise(card, model):
                if p.read_text().strip() == card]
         assert len(ids) == 1
         index = ids[0]
-        assert any(Path(f'/proc/asound/card{index}/{name}').is_file()
-                   for name in ('usbid', 'stream0')), 'Expected a USB sound card'
+        if usb_only:
+            assert any(Path(f'/proc/asound/card{index}/{name}').is_file()
+                       for name in ('usbid', 'stream0')), 'Expected a USB sound card'
         cfg.write_text('</usr/share/alsa/alsa.conf>\npcm.!default { type plug slave.pcm "hw:CARD='
                        + card + ',DEV=0" }\n')
     else:
@@ -134,6 +186,8 @@ def exercise(card, model):
               (statistics.median(times), max(times)), flush=True)
         if index is None:
             recovery(worker)
+            disable_during_stall()
+            reconnect(cfg)
         else:
             start = time.monotonic()
             ids = [f.proc.pid, worker]
@@ -143,11 +197,11 @@ def exercise(card, model):
                 assert ready() and workers() == {worker}
             gap = time.monotonic() - start
             cpu = [(ticks(p)-n) * 100 / os.sysconf('SC_CLK_TCK') / gap for p,n in zip(ids, counts)]
-            print('PASS USB standby %.1fs CPU main/worker %.1f%%/%.1f%% RSS %d/%d KiB' %
+            print('PASS PCM standby %.1fs CPU main/worker %.1f%%/%.1f%% RSS %d/%d KiB' %
                   (gap, *cpu, *map(rss,ids)), flush=True)
             f.turn('本地模拟测试')
             check_pcm(worker, index)
-            print('PASS mock chat while real USB duplex is open', flush=True)
+            print('PASS mock chat while physical duplex is open', flush=True)
         active = workers()
         f.api('settings', value={'voice': False})
         f.wait(lambda: not f.api('status')['live']['ready'], 6)
@@ -177,8 +231,8 @@ def exercise(card, model):
 if __name__ == '__main__':
     if {name for _, name in socket.if_nameindex()} != {'lo'}:
         raise SystemExit('This test requires an isolated network namespace with loopback only.')
-    if len(sys.argv) != 2 and not (len(sys.argv) == 4 and sys.argv[2]=='--usb'):
-        raise SystemExit('Usage: python3 tests/board_audio.py ./hotcat [--usb CARD]')
+    if len(sys.argv) != 2 and not (len(sys.argv) == 4 and sys.argv[2] in ('--usb', '--card')):
+        raise SystemExit('Usage: python3 tests/board_audio.py ./hotcat [--usb CARD | --card CARD]')
     urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
     with tempfile.TemporaryDirectory(prefix='hotcat-audio-') as d, \
             ThreadingHTTPServer(('127.0.0.1', 0), f.Model) as model:
@@ -191,7 +245,7 @@ if __name__ == '__main__':
             f.env.pop(k, None)
         threading.Thread(target=model.serve_forever, daemon=True).start()
         try:
-            exercise(sys.argv[3] if len(sys.argv) == 4 else None, model)
+            exercise(sys.argv[3] if len(sys.argv) == 4 else None, model, '--usb' in sys.argv)
         finally:
             if hasattr(f, 'proc'):
                 f.halt()

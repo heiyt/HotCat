@@ -144,8 +144,13 @@ function renderActivity(events){
 }
 function display(){
  const {live:l,settings:c}=data;
- $('name').textContent=c.name;$('status').textContent=!c.voice?'文字模式':l.ready?l.active?'对话中':'等待唤醒':'音频未就绪';
- const error=Date.now()<until?message:l.error||l.queue_warning||(c.voice&&l.audio_error)||l.notice;
+ const fault=c.voice&&!l.ready&&!l.enrolling&&!!l.audio_error;
+ const blocked=fault&&l.flow?.audio_driver_wait;
+ const retry=fault&&l.flow?.audio_retry_ms!=null;
+ const audioState=blocked?'等待声卡释放':retry?'等待自动重试':fault?'正在恢复语音':'音频未就绪';
+ $('name').textContent=c.name;$('status').textContent=!c.voice?'文字模式':l.ready?l.active?'对话中':'等待唤醒':audioState;
+ const clockWarning=l.flow?.clock_paused?'设备时间异常，已暂停任务调度。系统校时后会自动恢复。':'';
+ const error=Date.now()<until?message:l.error||clockWarning||l.queue_warning||(c.voice&&l.audio_error)||l.notice;
  $('banner').textContent=error;$('banner').hidden=!error;
  const pending=$('pendingApproval');
  const waiting=data.pendingApproval==='host'?'主机命令':data.pendingApproval==='script'?'工作区脚本':'';
@@ -153,12 +158,16 @@ function display(){
  if(!pending.hidden)pending.textContent=waiting+'待确认 · 去聊天页查看 →';
  $('talk').textContent=!c.voice&&!openingVoice?'重新开启':l.active?'挂断':'直接对话';
  $('talk').disabled=openingVoice||(c.voice&&!l.ready);
+ $('talk').hidden=fault;
+ $('retryAudio').hidden=!retry||blocked;
+ $('retryAudio').disabled=openingVoice||!retry||blocked;
  const inCall=c.voice&&l.ready&&l.active;
  const phase=inCall?(voiceLabels[l.phase]||'聆听中'):c.voice?$('status').textContent:openingVoice?'正在开启语音…':'语音已关闭';
  if($('phase').textContent!==phase)$('phase').textContent=phase;
  const hint=l.phase==='speaking'?'可以随时打断我':l.phase==='connecting'?'正在连接豆包':l.phase==='listening'?'请直接说话':'可以继续说';
  const speaker=c.engine==='seeduplex'?'豆包访客':l.who==='主人'||l.who==='访客'?l.who:'';
  $('who').textContent=!c.voice||!l.ready?'':inCall?[speaker,hint].filter(Boolean).join(' · '):'说「'+c.wake+'」唤醒我';
+ if(fault)$('who').textContent=blocked?'系统会自动复查，暂时可用文字聊天':'文字聊天和任务仍可使用';
  if($('cat').getAttribute('class')!==(l.emotion||'neutral'))$('cat').setAttribute('class',l.emotion||'neutral');
  $('mouth').setAttribute('ry',l.speaking?Math.min(10,l.mouth/7):0);
  $('stopChat').hidden=!l.busy;
@@ -172,6 +181,10 @@ function display(){
  if(f){
   const progress=p=>p.source+' · '+p.stage+(p.plan?' · 计划已完成 '+p.plan.join('/'):'')+(p.tool?' · '+(toolLabels[p.tool]||p.tool):'')+(p.round?' · 第 '+p.round+' 轮':'')+(p.last_result?' · 上次回执 '+p.last_result:'');
   const lines=[f.foreground?progress(f.foreground):'前台空闲'+(f.last_turn?' · 上轮'+f.last_turn:''),'后台运行 '+f.jobs.length+' / 2'+(f.last_job?' · 最近'+f.last_job:''),...f.jobs.map(progress)];
+  if(l.clock){
+   const syncState=f.clock_paused?'等待校时 · 任务调度已暂停':l.clock.synchronized===true?'已同步':l.clock.synchronized===false?'未同步':'同步状态未知';
+   lines.unshift('设备时间 '+(l.clock.local||'读取失败')+' · '+syncState);
+  }
   if(l.model_health){
    const h=l.model_health,minutes=Math.floor(l.uptime_s/60);
    lines.push('已运行 '+Math.floor(minutes/60)+' 小时 '+minutes%60+' 分钟 · 模型请求进行中 '+h.pending+'，完成 '+h.completed+'，重试 '+h.retries+'，失败 '+h.failures);
@@ -180,7 +193,9 @@ function display(){
     const low=[r.daily_low?'日常':'',r.complex_low?'复杂':''].filter(Boolean);
     lines.push('最近模型 · '+(r.last_slot?(r.last_model||r.last_slot)+'（'+r.route_reason+'）':'尚未调用')+' · 余额切换 '+r.switches+' 次'+(low.length?' · '+low.join('、')+'模型近期额度不足':''));
    }
-   lines.push('语音故障 '+f.audio_faults+' 次 · 已恢复 '+f.audio_recoveries+' 次');
+   const recovered=f.audio_last_recovery_ms;
+   lines.push('语音故障 '+f.audio_faults+' 次 · 已恢复 '+f.audio_recoveries+' 次'+(recovered==null?'':' · 最近恢复用时 '+(recovered/1000).toFixed(2)+' 秒'));
+   if(fault)lines.push(audioState+(retry?' · 本次等待 '+(f.audio_retry_ms/1000)+' 秒':''));
   }
   if(f.mcp)lines.push('本轮 MCP · '+f.mcp);
   if(l.tone){
@@ -314,6 +329,10 @@ function editTitle(chat){
  editor.showModal();input.select();
 }
 $('talk').onclick=()=>data?.settings.voice?act(data.live.active?'hang':'call'):enterVoice();
+$('retryAudio').onclick=async()=>{
+ $('retryAudio').disabled=true;
+ try{await act('retry_audio')}finally{await sync()}
+};
 initMemory();
 initTasks();
 initFiles();

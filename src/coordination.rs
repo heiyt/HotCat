@@ -16,10 +16,14 @@ pub struct Flow {
     #[serde(skip)]
     tone_blocked_until: u64,
     pub sequence: u64,
+    pub clock_paused: bool,
     pub audio_faults: u64,
     pub audio_recoveries: u64,
+    pub audio_retry_ms: Option<u64>,
+    pub audio_driver_wait: bool,
+    pub audio_last_recovery_ms: Option<u64>,
     #[serde(skip)]
-    recovering: bool,
+    recovering: Option<std::time::Instant>,
     pub mcp: Option<&'static str>,
     pub foreground: Option<Progress>,
     pub jobs: Vec<Progress>,
@@ -55,6 +59,7 @@ impl Progress {
     }
 }
 pub enum Event<'a> {
+    ClockPaused(bool),
     Advance(u64, Option<bool>),
     Expression(u64, &'a str, u8),
     ForgetTone,
@@ -67,6 +72,8 @@ pub enum Event<'a> {
     Finish(Lane, &'static str),
     Audio(behavior::Frame<'a>),
     AudioReset(String),
+    AudioRetry { delay: Duration, driver_wait: bool },
+    AudioRetryStarted,
     EnrollmentStarted,
     EnrollmentFinished(Option<String>),
     ClearError,
@@ -90,6 +97,12 @@ impl Live {
         use Event::*;
         let f = &mut self.flow;
         match event {
+            ClockPaused(paused) => {
+                if f.clock_paused == paused {
+                    return false;
+                }
+                f.clock_paused = paused;
+            }
             Advance(rev, source) => {
                 if rev <= self.turn {
                     return false;
@@ -183,18 +196,37 @@ impl Live {
                 if !frame.apply(self) {
                     return false;
                 }
-                if self.flow.recovering {
-                    self.flow.recovering = false;
-                    self.flow.audio_recoveries += 1;
+                let f = &mut self.flow;
+                f.audio_retry_ms = None;
+                f.audio_driver_wait = false;
+                if let Some(start) = f.recovering.take() {
+                    f.audio_recoveries += 1;
+                    f.audio_last_recovery_ms = Some(start.elapsed().as_millis() as u64);
                 }
             }
             AudioReset(error) => {
-                if !error.is_empty() && !f.recovering {
+                f.audio_retry_ms = None;
+                f.audio_driver_wait = false;
+                if error.is_empty() {
+                    f.recovering = None;
+                } else if f.recovering.is_none() {
                     f.audio_faults += 1;
-                    f.recovering = true;
+                    f.recovering = Some(std::time::Instant::now());
                 }
                 behavior::reset_status(self);
                 self.audio_error = error;
+            }
+            AudioRetry { delay, driver_wait } => {
+                if f.recovering.is_none() {
+                    return false;
+                }
+                f.audio_driver_wait = driver_wait;
+                f.audio_retry_ms = Some(delay.as_millis() as u64);
+            }
+            AudioRetryStarted => {
+                if f.audio_retry_ms.take().is_none() {
+                    return false;
+                }
             }
             EnrollmentStarted => {
                 self.enrolling = true;
@@ -236,6 +268,30 @@ impl App {
 }
 
 #[test]
+fn cancelling_audio_retries_does_not_count_a_recovery() {
+    let mut l = Live::default();
+    let waiting = || Event::AudioRetry {
+        delay: Duration::from_secs(2),
+        driver_wait: true,
+    };
+    assert!(!l.reduce(waiting()));
+    l.reduce(Event::AudioReset("声卡被占用".into()));
+    assert!(l.reduce(waiting()));
+    assert_eq!(l.flow.audio_retry_ms, Some(2000));
+    assert!(l.flow.audio_driver_wait);
+    l.reduce(Event::AudioReset(String::new()));
+    assert!(!l.reduce(waiting()));
+    assert!(!l.flow.audio_driver_wait && l.flow.audio_retry_ms.is_none());
+    l.reduce(Event::Audio(behavior::Frame {
+        phase: None,
+        thinking: false,
+        playback: None,
+    }));
+    assert_eq!(l.flow.audio_recoveries, 0);
+    assert!(l.flow.audio_last_recovery_ms.is_none());
+}
+
+#[test]
 fn repeated_audio_errors_count_once_until_a_good_frame() {
     let mut l = Live::default();
     let frame = || {
@@ -253,6 +309,7 @@ fn repeated_audio_errors_count_once_until_a_good_frame() {
         assert!(l.reduce(frame()));
         assert!(!l.reduce(frame()));
         assert_eq!(l.flow.audio_recoveries, n);
+        assert!(l.flow.audio_last_recovery_ms.is_some());
         assert!(l.audio_error.is_empty() && l.ready);
     }
 }

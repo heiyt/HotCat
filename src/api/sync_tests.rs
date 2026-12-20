@@ -7,6 +7,37 @@ fn state(a: &Arc<App>) -> R<V> {
     request(a, json!({"op":"state"}))
 }
 
+#[test]
+fn audio_retry_only_while_waiting_without_a_driver_block() -> R<()> {
+    let store = db::Store::open(":memory:".as_ref())?;
+    store.patch(&json!({"voice":true}))?;
+    let (tx, rx) = mpsc::sync_channel(2);
+    let app = Arc::new(App::new(store, PathBuf::new(), tx));
+    let retry = || request(&app, json!({"op":"retry_audio"}));
+    let wait = |driver_wait| {
+        app.emit(Event::AudioRetry {
+            delay: Duration::from_secs(4),
+            driver_wait,
+        })
+    };
+    assert!(retry().is_err());
+    app.emit(Event::AudioReset("等待中".into()));
+    wait(true);
+    assert!(request(&app, json!({"op":"call"})).is_err());
+    assert!(retry().is_err());
+    assert!(rx.try_recv().is_err());
+    wait(false);
+    retry()?;
+    assert!(
+        matches!(rx.try_recv(), Ok(voice::Control::Retry(epoch)) if epoch == app.voice.epoch())
+    );
+    assert!(retry().is_err());
+    wait(false);
+    request(&app, json!({"op":"settings","value":{"voice":false}}))?;
+    assert!(retry().is_err());
+    Ok(())
+}
+
 struct Fixture {
     app: Arc<App>,
     server: Server,
@@ -100,7 +131,12 @@ fn incremental_snapshots_track_guest_changes_and_late_voice() -> R<()> {
     let lite = delta()?;
     assert_eq!(lite["unchanged"], true);
     assert!(lite.get("messages").is_none());
-    assert!(lite.get("live").is_some());
+    assert!(lite["live"]["clock"]["local"].is_string());
+    assert!(lite["live"]["clock"].get("synchronized").is_some());
+    a.emit(Event::ClockPaused(true));
+    assert_eq!(delta()?["live"]["flow"]["clock_paused"], true);
+    a.emit(Event::ClockPaused(false));
+    assert_eq!(delta()?["live"]["flow"]["clock_paused"], false);
     a.sessions.clear_guest();
     assert!(delta()?.get("messages").is_some());
     let second = state(a)?;

@@ -25,6 +25,7 @@ const ERROR: u8 = 255;
 const MAX_PCM: usize = 12_000_000;
 const DEADLINE: Duration = Duration::from_secs(4);
 const CLOSE_GRACE: Duration = Duration::from_millis(1800);
+const KILL_GRACE: Duration = Duration::from_millis(200);
 
 // Keep the process handle until waitpid confirms exit, even after SIGKILL.
 // A D-state kernel thread must not cause a fork loop.
@@ -91,31 +92,82 @@ fn blocked_pcm(proc: &Path) -> std::io::Result<Option<String>> {
     Ok(None)
 }
 
+// Only an explicit microphone-off or service shutdown interrupts PCM I/O.
+// A weak handle cannot keep a socket alive after the supervisor lets go.
+#[derive(Default)]
+pub(super) struct Interrupt(Mutex<std::sync::Weak<Link>>);
+
+struct Link {
+    stream: UnixStream,
+    interrupted: AtomicBool,
+}
+
+impl Interrupt {
+    fn attach(&self, link: &Arc<Link>, current: impl FnOnce() -> bool) -> R<()> {
+        let mut slot = self.0.lock().unwrap();
+        if !current() {
+            return Err("本次音频启动已取消".into());
+        }
+        *slot = Arc::downgrade(link);
+        Ok(())
+    }
+
+    pub(super) fn stop(&self) {
+        let link = self.0.lock().unwrap().upgrade();
+        if let Some(link) = link {
+            link.interrupted.store(true, SeqCst);
+            // Wake a blocked read/write. The supervisor still owns child cleanup.
+            let _ = link.stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 pub(super) struct Device {
-    link: UnixStream,
+    link: Arc<Link>,
     commands: Vec<u8>,
     playing: bool,
     level: u32,
     managed: bool,
     broken: bool,
 }
+
+#[derive(Debug)]
+pub(super) struct DriverWait(String);
+
+impl std::fmt::Display for DriverWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for DriverWait {}
+
 impl Device {
-    pub fn open() -> R<Self> {
+    pub fn open(voice: &Runtime, epoch: u64) -> R<Self> {
         if let Some(wait) = blocked_pcm(Path::new("/proc"))? {
-            return Err(format!("声卡驱动仍在等待（{wait}），语音已暂停。文字和任务可用。").into());
+            return Err(DriverWait(format!(
+                "声卡驱动仍在等待（{wait}），语音已暂停。文字和任务可用。"
+            ))
+            .into());
         }
         let mut command = Command::new(std::env::current_exe()?);
         command.arg("--audio-worker");
-        Self::launch(command, DEADLINE)
+        Self::launch(command, DEADLINE, |link| {
+            voice.interrupt.attach(link, || voice.current(epoch))
+        })
     }
-    fn launch(mut command: Command, timeout: Duration) -> R<Self> {
+    fn launch(
+        mut command: Command,
+        timeout: Duration,
+        register: impl FnOnce(&Arc<Link>) -> R<()>,
+    ) -> R<Self> {
         reap();
         let (parent, child) = UnixStream::pair()?;
         let mut device = Self::new(parent, timeout)?;
+        register(&device.link)?;
         {
             let mut slot = CHILD.lock().unwrap();
             if slot.is_some() {
-                return Err("上一音频进程尚未退出，请检查驱动等待点".into());
+                return Err(DriverWait("上一音频进程尚未退出，正在等待声卡释放".into()).into());
             }
             let process = command
                 .stdin(Stdio::from(OwnedFd::from(child)))
@@ -137,7 +189,10 @@ impl Device {
         link.set_read_timeout(Some(timeout))?;
         link.set_write_timeout(Some(timeout))?;
         Ok(Self {
-            link,
+            link: Arc::new(Link {
+                stream: link,
+                interrupted: AtomicBool::new(false),
+            }),
             commands: vec![],
             playing: false,
             level: 0,
@@ -199,25 +254,26 @@ impl Device {
     // A partial frame leaves both sides out of sync. Never reuse that socket.
     // A recognizer or provider error does not poison the PCM connection.
     pub fn broken(&self) -> bool {
-        self.broken
+        self.broken || self.link.interrupted.load(SeqCst)
     }
     fn request(&mut self, op: u8) -> R<()> {
-        if self.broken {
+        if self.broken() {
             return Err("音频连接已失效".into());
         }
         self.broken = true;
         self.commands.push(op);
-        self.link
+        let mut stream = &self.link.stream;
+        stream
             .write_all(&self.commands)
             .map_err(|e| format!("音频进程写入中断 · {e}"))?;
         self.commands.clear();
         let mut status = [0; 2];
-        self.link
+        stream
             .read_exact(&mut status)
             .map_err(|e| format!("音频进程无响应或已退出 · {e}"))?;
         if status[0] == ERROR {
             let mut buf = vec![0; usize::from(status[1])];
-            self.link.read_exact(&mut buf)?;
+            stream.read_exact(&mut buf)?;
             return Err(format!("音频进程 · {}", String::from_utf8_lossy(&buf)).into());
         }
         if status[0] > 1 || status[1] > 100 {
@@ -235,7 +291,7 @@ impl Device {
         self.request(READ)
             .map_err(|e| format!("采集帧失败 · {e}"))?;
         let mut data = [0u8; 640];
-        self.link
+        (&self.link.stream)
             .read_exact(&mut data)
             .inspect_err(|_| self.broken = true)?;
         Ok(Some(std::array::from_fn(|i| {
@@ -245,13 +301,17 @@ impl Device {
 }
 // Only the capture supervisor drops a managed Device. Give ALSA time to
 // stop the streams in order. Never join a driver thread in the main process.
-fn close_link(link: &UnixStream, mut exited: impl FnMut() -> bool) -> bool {
+fn close_link(link: &UnixStream, exited: impl FnMut() -> bool) -> bool {
     if let Err(e) = link.shutdown(Shutdown::Write) {
         if e.kind() != std::io::ErrorKind::NotConnected {
             eprintln!("关闭音频连接失败 · {e}");
         }
     }
-    let until = Instant::now() + CLOSE_GRACE;
+    wait_for_exit(CLOSE_GRACE, exited)
+}
+
+fn wait_for_exit(limit: Duration, mut exited: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + limit;
     while !exited() {
         if Instant::now() >= until {
             return false;
@@ -263,12 +323,11 @@ fn close_link(link: &UnixStream, mut exited: impl FnMut() -> bool) -> bool {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if !self.managed
-            || close_link(&self.link, || {
-                reap();
-                pid().is_none()
-            })
-        {
+        let exited = || {
+            reap();
+            pid().is_none()
+        };
+        if !self.managed || close_link(&self.link.stream, exited) {
             return;
         }
         if let Some(child) = CHILD.lock().unwrap().as_mut() {
@@ -277,7 +336,10 @@ impl Drop for Device {
                 eprintln!("终止音频进程失败 · {e}");
             }
         }
-        reap();
+        // SIGKILL is asynchronous. A single try_wait here can miss the exit
+        // just before the disabled supervisor goes to sleep for three seconds.
+        // Retain the slot if an uninterruptible driver still owns the child.
+        wait_for_exit(KILL_GRACE, exited);
     }
 }
 
@@ -370,7 +432,17 @@ fn exchange(link: &mut UnixStream, audio: &mut Audio<Cat>) -> R<()> {
                 }
                 packet[0] = u8::from(audio.playing());
                 packet[1] = audio.level().min(100) as u8;
-                link.write_all(&packet[..if read { 642 } else { 2 }])?;
+                // A parent shutting down the microphone can close its read
+                // side while this frame is being captured. Retire normally.
+                if let Err(e) = link.write_all(&packet[..if read { 642 } else { 2 }]) {
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        return Ok(());
+                    }
+                    return Err(e.into());
+                }
             }
             _ => return Err("未知音频命令".into()),
         }
@@ -381,6 +453,30 @@ fn exchange(link: &mut UnixStream, audio: &mut Audio<Cat>) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disabling_audio_wakes_the_pending_read_and_cannot_close_the_next_link() -> R<()> {
+        let interrupt = Interrupt::default();
+        let (a, mut unresponsive) = UnixStream::pair()?;
+        let mut device = Device::new(a, DEADLINE)?;
+        interrupt.attach(&device.link, || true)?;
+        let read = thread::spawn(move || device.read().is_err() && device.broken());
+        let mut request = [0u8];
+        unresponsive.set_read_timeout(Some(Duration::from_secs(2)))?;
+        unresponsive.read_exact(&mut request)?;
+        assert_eq!(request, [READ]);
+        let start = Instant::now();
+        interrupt.stop();
+        assert!(read.join().unwrap());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(interrupt.0.lock().unwrap().upgrade().is_none());
+
+        let (a, _peer) = UnixStream::pair()?;
+        let next = Device::new(a, DEADLINE)?;
+        assert!(interrupt.attach(&next.link, || false).is_err());
+        interrupt.stop();
+        assert!(!next.broken());
+        Ok(())
+    }
     #[test]
     fn previous_service_pcm_wait_blocks_reopen_only_until_released() -> R<()> {
         let proc = workspace::test_root("pcm-proc");
@@ -432,23 +528,26 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_recovers_from_a_stalled_child_without_waiting_on_exit() -> R<()> {
+    fn stalled_child_is_reaped_before_supervisor_goes_idle() -> R<()> {
         for _ in 0..2 {
             let mut command = Command::new("/bin/sleep");
             command.arg("10");
             let start = Instant::now();
-            let failure = Device::launch(command, Duration::from_millis(80))
+            let failure = Device::launch(command, Duration::from_millis(80), |_| Ok(()))
                 .err()
                 .ok_or("意外握手")?;
             assert!(failure.to_string().contains("无响应"), "{failure}");
             assert!(start.elapsed() < Duration::from_secs(3));
-            while pid().is_some() && start.elapsed() < Duration::from_secs(4) {
-                thread::sleep(Duration::from_millis(20));
-                reap();
-            }
             assert_eq!(pid(), None);
         }
         Ok(())
+    }
+
+    #[test]
+    fn uninterruptible_worker_cannot_block_reaping_forever() {
+        let start = Instant::now();
+        assert!(!wait_for_exit(KILL_GRACE, || false));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

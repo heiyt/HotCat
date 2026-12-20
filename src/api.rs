@@ -42,6 +42,7 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
                 v["live"]["tone"] = json!(live.tone.get(std::time::Instant::now()));
                 v
             };
+            v["live"]["clock"] = clock::snapshot(&d);
             let rev = a.sessions.snapshot(
                 &mut v,
                 format!("{instance}-{}", d.0.total_changes()),
@@ -281,6 +282,23 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             };
             settings::apply(a, &before, &after);
         }
+        "retry_audio" => {
+            let _guard = a.dispatch.lock().unwrap();
+            if a.db().setting()?["voice"] != true {
+                return Err("麦克风已关闭".into());
+            }
+            let mut live = a.live.lock().unwrap();
+            if live.flow.audio_driver_wait {
+                return Err("仍在等待声卡释放，系统会自动复查".into());
+            }
+            if live.ready || live.enrolling || live.flow.audio_retry_ms.is_none() {
+                return Err("当前没有等待重试的音频故障".into());
+            }
+            a.voice.send(voice::Control::Retry)?;
+            live.reduce(Event::AudioRetryStarted);
+            drop(live);
+            a.events.signal();
+        }
         "call" | "hang" | "enroll" => {
             let _guard = a.dispatch.lock().unwrap();
             if op == "enroll" && a.db().setting()?["engine"] == "seeduplex" {
@@ -291,6 +309,9 @@ fn request(a: &Arc<App>, x: V) -> R<V> {
             }
             if op == "call" && a.db().setting()?["voice"] != true {
                 return Err("请先开启麦克风".into());
+            }
+            if op == "call" && !a.live.lock().unwrap().ready {
+                return Err("音频尚未就绪，请恢复后再发起对话".into());
             }
             a.voice.send(match op {
                 "call" => voice::Control::Call,

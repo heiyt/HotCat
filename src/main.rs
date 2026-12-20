@@ -2,6 +2,7 @@ mod agent;
 mod api;
 mod behavior;
 mod board;
+mod clock;
 mod conditions;
 mod coordination;
 use coordination::{Event, Lane};
@@ -229,6 +230,7 @@ fn main() -> R<()> {
     if args.first().is_some_and(|x| x != "serve") {
         return api::cli(&root, &addr, &args);
     }
+    clock::wait_at_start();
     let server = api::listen(&addr)?;
     // SQLite, model features and the access token must stay local to this user.
     unsafe {
@@ -274,6 +276,7 @@ fn main() -> R<()> {
     );
     let result = api::serve(a.clone(), server, &token, &addr);
     a.stop_service.store(true, SeqCst);
+    a.voice.interrupt_device();
     a.voice.wake(&a.live);
     board.thread().unpark();
     // Bound service shutdown even if opening or closing PCM is stuck.

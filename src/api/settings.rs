@@ -43,6 +43,9 @@ pub(super) fn apply(app: &App, before: &V, after: &V) {
         || (!classic && changed(&["seed_key", "seed_voice"]))
     {
         app.invalidate_capture();
+        if before["voice"] == true && after["voice"] != true {
+            app.voice.interrupt_device();
+        }
     }
     if changed(&[
         "notify",

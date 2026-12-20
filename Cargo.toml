@@ -1,6 +1,6 @@
 [package]
 name = "hotcat"
-version = "1.4.2"
+version = "1.5.0"
 description = "Linux voice companion with local wake words, chat, tasks and robot control"
 repository = "https://github.com/heiyt/HotCat"
 edition = "2021"

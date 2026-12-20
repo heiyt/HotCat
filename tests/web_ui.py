@@ -1,5 +1,8 @@
 """Headless Chromium UI test, local HTML fixture, disposable browser profile."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pathlib
+import queue
+import threading
 import subprocess
 import sys
 import tempfile
@@ -55,13 +58,27 @@ const press=(id,txt)=>[...$(id).querySelectorAll('button')].find(b=>b.textConten
  check(sent.some(x=>x.op==='cancel_queued'&&x.turn===2),'cancel');
  fixture.live.model_health={pending:1,completed:20,retries:2,failures:1,routing:{last_slot:'日常',route_reason:'余额不足切换',switches:1,complex_low:true}};
  fixture.live.uptime_s=3720;
+ fixture.live.clock={local:'2017-08-05 17:00:08',synchronized:false};
  fixture.live.flow={audio_faults:3,audio_recoveries:2,foreground:{plan:[1,2],source:'文字',stage:'工具执行',tool:'mcp_sensor',round:2},jobs:[],mcp:'已连接'};
  fixture.live.tone=['happy',62];
+ fixture.live.flow.clock_paused=true;
  press('nav','设备');await pause();
+ check($('runtimeFlow').textContent.includes('2017-08-05 17:00:08 · 等待校时')&&!$('banner').hidden&&$('banner').textContent.includes('暂停任务调度'),'clock warning');
+ check($('runtimeFlow').scrollWidth<=$('runtimeFlow').clientWidth,'clock layout');
+ fixture.live.clock={local:'2026-12-20 12:50:02',synchronized:true};
+ fixture.live.flow.clock_paused=false;await sync();
+ check($('banner').hidden&&$('runtimeFlow').textContent.includes('2026-12-20 12:50:02 · 已同步'),'automatic clock recovery');
+ fixture.live.clock.synchronized=false;await sync();
+ check($('banner').hidden&&$('runtimeFlow').textContent.includes('未同步'),'offline local clock');
+ fixture.live.clock.synchronized=null;await sync();
+ check($('runtimeFlow').textContent.includes('同步状态未知'),'unknown clock');
+ fixture.live.clock.synchronized=true;await sync();
  const flow=$('runtimeFlow').textContent;
  check(flow.includes('mcp_sensor')&&flow.includes('第 2 轮')&&flow.includes('开心')&&flow.includes('已连接'),'runtime state');
  check(flow.includes('余额不足切换')&&flow.includes('复杂模型近期额度不足'),'fallback status');
  check(flow.includes('已运行 1 小时 2 分钟')&&flow.includes('重试 2')&&flow.includes('已恢复 2 次')&&flow.includes('计划已完成 1/2'),'runtime health');
+ fixture.live.flow.audio_last_recovery_ms=1230;await sync();
+ check($('runtimeFlow').textContent.includes('最近恢复用时 1.23 秒'),'recovery duration');
  press('nav','任务');await pause();
  $('goalPanel').open=true;
  check($('goalList').textContent.includes('检查间隙'),'goals');
@@ -111,25 +128,68 @@ const press=(id,txt)=>[...$(id).querySelectorAll('button')].find(b=>b.textConten
  mem.importance.value='5';$('saveMemory').click();await pause();
  check(sent.some(x=>x.op==='remember'&&x.id===1&&x.rev===7&&x.previous==='测试'&&x.importance===5),'edit memory');
  press('nav','语音');await pause();check($('status').textContent==='等待唤醒','standby');
+ fixture.live.ready=false;fixture.live.audio_error='测试故障';fixture.live.flow.audio_retry_ms=4000;await sync();
+ check($('phase').textContent==='等待自动重试'&&$('talk').hidden&&!$('retryAudio').hidden,'retry waiting');
+ check($('retryAudio').getBoundingClientRect().width>0&&$('stage').scrollWidth<=$('stage').clientWidth,'retry layout');
+ $('retryAudio').click();await pause();check(sent.filter(x=>x.op==='retry_audio').length===1,'retry once');
+ fixture.live.flow.audio_driver_wait=true;await sync();
+ check($('retryAudio').hidden&&$('talk').hidden&&$('phase').textContent==='等待声卡释放','blocked');
+ fixture.live.ready=true;fixture.live.audio_error='';fixture.live.flow.audio_driver_wait=false;fixture.live.flow.audio_retry_ms=null;await sync();
+ check(!$('talk').hidden&&$('retryAudio').hidden&&$('phase').textContent==='等待唤醒','audio restored');
  fixture.live.active=true;fixture.live.phase='recognizing';await sync();
  check($('status').textContent==='对话中'&&$('phase').textContent==='正在识别','phase');
  fixture.live.who='访客';await sync();check($('who').textContent.startsWith('访客 · '),'guest in call');
  fixture.live.who='主人';await sync();check($('who').textContent.startsWith('主人 · '),'owner in call');
  fixture.settings.engine='seeduplex';await sync();check($('who').textContent.startsWith('豆包访客 · '),'guest cloud');
- document.body.innerText='TEST_PASS';
-})().catch(e=>document.body.innerText='TEST_FAIL '+e.message);
+ check(innerWidth===Number(location.search.slice(1)), 'unexpected viewport width');
+ navigator.sendBeacon('/report','TEST_PASS '+innerWidth);
+})().catch(e=>navigator.sendBeacon('/report','TEST_FAIL '+e.message));
 """
 js = '\n'.join([setup] + [load(s + '.js') for s in ('settings','files','tasks','memory','app')] + [checks])
 html = load('index.html').replace('/*STYLE*/', load('style.css')).replace('/*JS*/', js)
-with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
-    page = pathlib.Path(d) / 'fixture.html'
-    page.write_text(html, encoding='utf-8')
-    for width in (390, 1136):
-        r = subprocess.run([sys.argv[1], '--headless', '--disable-background-networking',
-                            '--no-first-run', '--disable-extensions', '--disable-gpu',
-                            '--user-data-dir=' + d + '/profile' + str(width), '--dump-dom',
-                            '--virtual-time-budget=3000', f'--window-size={width},810', page.as_uri()],
-                           capture_output=True, timeout=30)
-        body = r.stdout.decode('utf-8',errors='replace').split('<body>')[-1]
-        assert 'TEST_PASS</body>' in body, (r.returncode,body[:120])
-        print('PASS', width, 'downloads, save formats, runtime, queue, goals, conditions, quiet hours, MCP, reply style, memory, voice')
+# A headless browser may clamp its outer window to a desktop minimum or
+# relaunch without stdout. Test an exact viewport and collect results locally.
+class FixtureHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == '/':
+            body = f'<!doctype html><style>*{{margin:0;border:0}}</style><iframe width="{width}" height="810" src="/case?{width}"></iframe>'
+        elif self.path == f'/case?{width}':
+            body = html
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def do_POST(self):
+        if self.path != '/report':
+            return self.send_error(404)
+        result = self.rfile.read(min(512, int(self.headers['Content-Length'])))
+        self.send_response(204)
+        self.end_headers()
+        reports.put(result.decode())
+
+
+for width in (390, 1136):
+    reports = queue.Queue()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d, ThreadingHTTPServer(('127.0.0.1', 0), FixtureHandler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            r = subprocess.run([sys.argv[1], '--headless', '--disable-background-networking',
+                                '--no-first-run', '--disable-extensions', '--disable-gpu',
+                                '--user-data-dir=' + d, '--dump-dom', '--hide-scrollbars',
+                                '--virtual-time-budget=4000', '--window-size=1136,810',
+                                f'http://127.0.0.1:{server.server_port}/'],
+                               capture_output=True, timeout=30)
+            try:
+                result = reports.get(timeout=15)
+            except queue.Empty:
+                raise AssertionError(f'No browser result for {width}px, exit {r.returncode}') from None
+            assert result == f'TEST_PASS {width}', result
+            print('PASS', width, 'clock, audio recovery, downloads, save formats, runtime, queue, goals, conditions, quiet hours, MCP, reply style, memory, voice')
+        finally:
+            server.shutdown()

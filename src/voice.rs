@@ -27,11 +27,12 @@ pub enum Control {
     Call(u64),
     Hang(u64),
     Enroll(u64),
+    Retry(u64),
     Reload,
 }
 fn command(control: &Receiver<Control>, epoch: u64) -> Option<Control> {
     control.try_iter().find(|cmd| match cmd {
-        Control::Reload => false,
+        Control::Reload | Control::Retry(_) => false,
         Control::Call(id) | Control::Hang(id) | Control::Enroll(id) => *id == epoch,
     })
 }
@@ -39,6 +40,7 @@ fn command(control: &Receiver<Control>, epoch: u64) -> Option<Control> {
 // Capture configuration has a separate lifetime from text and serial settings.
 pub struct Runtime {
     model: Arc<providers::ModelClient>,
+    interrupt: worker::Interrupt,
     generation: AtomicU64,
     commands: SyncSender<Control>,
     turn: session::Current,
@@ -57,6 +59,7 @@ impl Runtime {
     ) -> Self {
         Self {
             model,
+            interrupt: Default::default(),
             commands,
             turn,
             settings,
@@ -68,6 +71,12 @@ impl Runtime {
     }
     pub fn epoch(&self) -> u64 {
         self.generation.load(SeqCst)
+    }
+    fn current(&self, epoch: u64) -> bool {
+        self.epoch() == epoch && !self.stop_service.load(SeqCst)
+    }
+    pub fn interrupt_device(&self) {
+        self.interrupt.stop();
     }
     pub fn pending(&self) -> usize {
         self.unsaid.load(SeqCst)
@@ -105,22 +114,62 @@ struct Retry {
     failures: u32,
 }
 impl Retry {
-    fn delay(&mut self, ran: Duration) -> Duration {
+    fn delay(&mut self, ran: Duration, lost_stream: bool) -> Duration {
         if ran >= Duration::from_secs(30) {
             self.failures = 0
         }
+        // A previously working worker may have exited unexpectedly. Give it
+        // one fast restart. Repeated losses and failed opens still back off.
+        let fast = lost_stream && self.failures == 0;
         let seconds = 2u64 << self.failures.min(4);
         self.failures = self.failures.saturating_add(1);
-        Duration::from_secs(seconds.min(30))
+        if fast {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(seconds.min(30))
+        }
     }
 }
+
+// Only a retry or enrollment for the current capture may shorten the wait.
+// Do not carry a call request across a fault or reset backoff on a stale command.
+fn await_retry(
+    a: &App,
+    epoch: u64,
+    control: &Receiver<Control>,
+    delay: Duration,
+    driver_wait: bool,
+) -> bool {
+    if !a.voice.current(epoch) {
+        return false;
+    }
+    a.emit(Event::AudioRetry { delay, driver_wait });
+    let until = Instant::now() + delay;
+    let mut enroll = false;
+    while a.voice.current(epoch) && Instant::now() < until {
+        match control.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Control::Enroll(requested)) if requested == epoch => {
+                enroll = true;
+                break;
+            }
+            Ok(Control::Retry(requested)) if requested == epoch && !driver_wait => break,
+            Err(_) => break,
+            _ => continue,
+        }
+    }
+    a.emit(Event::AudioRetryStarted);
+    enroll
+}
+
 #[test]
 fn failing_device_opens_back_off_then_reset() {
     let mut r = Retry::default();
     for secs in [2, 4, 8, 16, 30, 30] {
-        assert_eq!(r.delay(Duration::ZERO).as_secs(), secs);
+        assert_eq!(r.delay(Duration::ZERO, false).as_secs(), secs);
     }
-    assert_eq!(r.delay(Duration::from_secs(60)).as_secs(), 2);
+    assert_eq!(r.delay(Duration::from_secs(60), false).as_secs(), 2);
+    assert_eq!(r.delay(Duration::from_secs(60), true).as_millis(), 250);
+    assert_eq!(r.delay(Duration::ZERO, true).as_secs(), 4);
 }
 
 pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> {
@@ -133,6 +182,9 @@ pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> 
         let mut retry = Retry::default();
         while !a.stop_service.load(SeqCst) {
             worker::reap();
+            if device.as_ref().is_some_and(worker::Device::broken) {
+                device.take();
+            }
             let epoch = a.voice.epoch();
             let cfg = a.db().setting();
             if !cfg.as_ref().is_ok_and(notifications_enabled) {
@@ -152,8 +204,15 @@ pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> 
                     continue;
                 }
             };
-            {
+            let broken = device.as_ref().is_some_and(worker::Device::broken);
+            let lost_stream = {
                 let _guard = a.dispatch.lock().unwrap();
+                // A blocked read may finish long after the microphone was
+                // disabled. Its failure cannot belong to the next session.
+                if !a.voice.current(epoch) {
+                    retry = Retry::default();
+                    continue;
+                }
                 // A failed open did not own a conversation. Repeated driver
                 // checks must not cancel other work or invalidate UI snapshots.
                 if device.is_some() {
@@ -163,6 +222,7 @@ pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> 
                     a.sessions.clear_guest();
                 }
                 let mut l = a.live.lock().unwrap();
+                let was_ready = l.ready;
                 let error = result
                     .as_ref()
                     .err()
@@ -172,22 +232,22 @@ pub fn spawn(a: Arc<App>, control: Receiver<Control>) -> thread::JoinHandle<()> 
                     l.reduce(Event::AudioReset(error));
                     a.events.signal();
                 }
-            }
-            if device.as_ref().is_some_and(worker::Device::broken) {
+                was_ready && broken
+            };
+            if broken {
                 device.take();
             }
             if let Ok(true) = result {
                 enroll_with(&a, epoch, &mut device)
             }
-            if result.is_err() {
+            if let Err(error) = result {
                 // Settings and shutdown wake the supervisor immediately.
-                let delay = retry.delay(started.elapsed());
-                if !a.stop_service.load(SeqCst) && epoch == a.voice.epoch() {
-                    match control.recv_timeout(delay) {
-                        Ok(Control::Enroll(requested)) => enroll_with(&a, requested, &mut device),
-                        Ok(Control::Reload) => retry = Retry::default(),
-                        _ => (),
-                    }
+                let delay = retry.delay(started.elapsed(), lost_stream);
+                if await_retry(&a, epoch, &control, delay, error.is::<worker::DriverWait>()) {
+                    enroll_with(&a, epoch, &mut device);
+                }
+                if !a.voice.current(epoch) {
+                    retry = Retry::default();
                 }
             } else {
                 retry = Retry::default()
@@ -204,7 +264,7 @@ fn session(
 ) -> R<bool> {
     let audio = match device {
         Some(audio) => audio,
-        None => device.insert(worker::Device::open()?),
+        None => device.insert(worker::Device::open(&a.voice, epoch)?),
     };
     let result = if c["engine"] == "seeduplex" {
         realtime::run(a, c, epoch, control, audio)
@@ -233,7 +293,7 @@ fn enroll_with(a: &App, epoch: u64, device: &mut Option<worker::Device>) {
     let r = (|| -> R<()> {
         let audio = match device {
             Some(audio) => audio,
-            None => device.insert(worker::Device::open()?),
+            None => device.insert(worker::Device::open(&a.voice, epoch)?),
         };
         audio.clear_input();
         let p = voice_core::speaker::enroll_with(

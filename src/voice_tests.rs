@@ -2,6 +2,25 @@ use super::*;
 use tiny_http::{Response, Server};
 
 #[test]
+fn only_the_current_retry_can_shorten_backoff() -> R<()> {
+    let app = test_app()?;
+    let epoch = app.voice.epoch();
+    let (tx, rx) = mpsc::sync_channel(4);
+    for blocked in [true, false] {
+        tx.send(Control::Retry(epoch - 1))?;
+        tx.send(Control::Call(epoch))?;
+        tx.send(Control::Retry(epoch))?;
+        tx.send(Control::Enroll(epoch))?;
+        let enroll = await_retry(&app, epoch, &rx, Duration::from_secs(1), blocked);
+        assert_eq!(enroll, blocked);
+        if !blocked {
+            assert!(matches!(rx.try_recv(), Ok(Control::Enroll(_))));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn stale_enrollment_cannot_restore_a_cleared_print() -> R<()> {
     let a = test_app()?;
     let epoch = a.voice.epoch();
